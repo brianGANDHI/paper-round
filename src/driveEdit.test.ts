@@ -611,6 +611,49 @@ describe('what a change of side does to the no-throw houses', () => {
     expect(sideChangeNote(before, paintMetres(before, 1500, 2500, 'transit')!)).toBeNull()
   })
 
+  describe('and to the apartment blocks, which alert only on a side thrown too', () => {
+    it('says when blocks will be on no side thrown, and that each still alerts once, with no reason after it to take that back', () => {
+      const before = withHouses(house('k', 1500, 'block'), house('m', 2500, 'block'))
+      expect(sideChangeNote(before, paintMetres(before, 1400, 1600, 'transit')!)).toBe('1 apartment block will now be on no side you throw, so it still alerts once')
+      expect(sideChangeSentence(before, paintMetres(before, 1200, 2800, 'right')!)).toBe('2 apartment blocks will now be on no side you throw, so each still alerts once.')
+      // A block thrown on its only pass, on the right going up a street thrown starboard both ways, with the way up painted port.
+      const once = built([0, 1000, 0], ['right', 'right'], [house('k', 500, 'block', 10)])
+      expect(sideChangeSentence(once, paintMetres(once, 100, 900, 'left')!)).toBe('1 apartment block will now be on no side you throw, so it still alerts once.')
+    })
+
+    it('says when they will alert on a side thrown again, which is the other way round', () => {
+      const before = withHouses(house('k', 1500, 'block'))
+      const transit = paintMetres(before, 1200, 2800, 'transit')!
+      expect(sideChangeSentence(transit, before)).toBe('1 apartment block will now alert on a side you throw.')
+    })
+
+    it('counts the passes of a block on a street driven twice, as for a house', () => {
+      const there = built([0, 1000, 0], ['left', 'right'], [house('k', 500, 'block')])
+      expect(sideChangeSentence(there, paintMetres(there, 100, 900, 'transit')!)).toBe('1 apartment block will now stay quiet on one pass. An apartment block only alerts on a side you throw.')
+      // It alerts only until it has been driven past once, so it is not said to alert on more passes: its side is thrown on more.
+      expect(sideChangeNote(paintMetres(there, 100, 900, 'transit')!, there)).toBe('1 apartment block will now have its side thrown on one more pass')
+    })
+
+    it('tells of the houses first, with the reason for the houses alone when the block still alerts once', () => {
+      const before = withHouses(house('a', 1500), house('k', 2000, 'block'))
+      expect(sideChangeSentence(before, paintMetres(before, 1200, 2800, 'transit')!)).toBe(
+        '1 no-throw house will now stay quiet; 1 apartment block will now be on no side you throw, so it still alerts once. A no-throw house only alerts on a side you throw.',
+      )
+    })
+
+    it('gives the reason for both when houses and blocks go quiet on some passes', () => {
+      const there = built([0, 1000, 0], ['left', 'right'], [house('a', 500), house('k', 500, 'block')])
+      expect(sideChangeSentence(there, paintMetres(there, 100, 900, 'transit')!)).toBe(
+        '1 no-throw house will now stay quiet on one pass; 1 apartment block will now stay quiet on one pass. No-throw houses and apartment blocks only alert on a side you throw.',
+      )
+    })
+
+    it('says nothing of a block further from the route than the reach, which alerts whatever is thrown', () => {
+      const far = withHouses(house('k', 2000, 'block', 90))
+      expect(sideChangeNote(far, paintMetres(far, 1200, 2800, 'transit')!)).toBeNull()
+    })
+  })
+
   it('counts the difference, so a house already quiet is not counted again', () => {
     const before = paintMetres(withHouses(house('a', 1500), house('b', 2500), house('c', 3500)), 1400, 1600, 'transit')!
     expect(sideChangeNote(before, paintMetres(before, 1200, 3800, 'transit')!)).toBe('2 no-throw houses will now stay quiet')

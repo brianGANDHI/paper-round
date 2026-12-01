@@ -96,17 +96,32 @@ export function barBundleSaid(bundle: NextBundle): string {
   return `${bundle.lead}: ${bundle.name}${bundle.distance ? `, ${bundle.distance}` : ''}${left}${bundle.papers ? `, ${bundle.papers}` : ''}${bundle.missed > 0 ? `. ${bundle.missed} missed` : ''}.`
 }
 
-/** The part of a Leaflet map that the zoom buttons use. */
-export interface ZoomMap {
+/**
+ * The part of a Leaflet map that the zoom buttons use. `P` is a point on the map as Leaflet takes it for `setZoomAround` (a Leaflet `Point`, in
+ * pixels from the map's top left corner), for buttons that zoom about somewhere other than the middle of the map.
+ */
+export interface ZoomMap<P = unknown> {
   getZoom(): number
   getMinZoom(): number
   getMaxZoom(): number
   setZoom(zoom: number): unknown
+  /** Zooms keeping what is at `about` where it is on the screen. */
+  setZoomAround?(about: P, zoom: number): unknown
 }
 
-/** The zoom the buttons are heading for while the map has not got there yet, or null when they are not heading anywhere. */
-export interface ZoomGoal {
+/**
+ * The zoom the buttons are heading for while the map has not got there yet, or null when they are not heading anywhere; and the point the
+ * last press zoomed about, or none (null, or left out) for the middle of the map.
+ */
+export interface ZoomGoal<P = unknown> {
   current: number | null
+  about?: P | null
+}
+
+/** One step of the zoom, about `about` when there is one and the map can, and about the middle of the map when not. */
+function zoomTo<P>(map: ZoomMap<P>, want: number, about: P | null | undefined): void {
+  if (about != null && map.setZoomAround) map.setZoomAround(about, want)
+  else map.setZoom(want)
 }
 
 /**
@@ -115,21 +130,26 @@ export interface ZoomGoal {
  * the same zoom as the first and be lost. The steps instead count from the zoom the last press was heading for (`goal`), and
  * `settleZoom` carries on to it when Leaflet has finished. At the limit of the zoom with nothing under way there is nowhere to go
  * and no goal is kept, so a pinch that follows is not undone.
+ *
+ * The step is about the middle of the map, or about `about` when it is given (Setup's buttons zoom about the middle of the part of the map its
+ * panel leaves clear), and so is the step `settleZoom` carries on with. Leaflet works out where the map goes from the zoom it is at when asked,
+ * so a press made before the last one has started still lands about that point, two steps in.
  */
-export function stepZoom(map: ZoomMap, goal: ZoomGoal, by: number): void {
+export function stepZoom<P>(map: ZoomMap<P>, goal: ZoomGoal<P>, by: number, about?: P | null): void {
   const here = Math.round(map.getZoom())
   // From a whole zoom, so a half step left by an interrupted zoom doesn't carry on.
   const want = Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), Math.round(goal.current ?? map.getZoom()) + by))
   if (goal.current === null && want === here) return
   goal.current = want
-  map.setZoom(want)
+  goal.about = about ?? null
+  zoomTo(map, want, goal.about)
 }
 
-/** Call when the map has finished zooming: carries on to the zoom the buttons were heading for if a press was lost to the animation, and forgets the goal once it is reached. */
-export function settleZoom(map: ZoomMap, goal: ZoomGoal): void {
+/** Call when the map has finished zooming: carries on to the zoom the buttons were heading for if a press was lost to the animation, about the point the last press was, and forgets the goal once it is reached. */
+export function settleZoom<P>(map: ZoomMap<P>, goal: ZoomGoal<P>): void {
   const want = goal.current
   goal.current = null
   if (want === null || want === Math.round(map.getZoom())) return
   goal.current = want
-  map.setZoom(want)
+  zoomTo(map, want, goal.about)
 }

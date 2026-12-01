@@ -158,7 +158,6 @@ describe('the words of the app as a whole', () => {
     expect(files).toContain('AlertBanner.tsx')
     expect(files).toContain('sideVoice.ts')
     const found = files.flatMap((f) => (code(f).match(/.*\b(?:Left|Right|LEFT|RIGHT)\b.*/g) ?? []).map((line) => `${f}: ${line.trim()}`))
-    // "Left alone" is the round waiting for an answer: nothing to do with a side.
-    expect(found.filter((line) => !line.includes('Left alone,'))).toEqual([])
+    expect(found).toEqual([])
   })
 })

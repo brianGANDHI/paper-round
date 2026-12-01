@@ -1,6 +1,8 @@
 import { aheadText, alertSpeech, alertText, platesLayout, plateText } from './alerts'
 import { BLOCK_GLYPH, SIDE_SHORT } from './colors'
+import { plural } from './format'
 import { Icon } from './Icon'
+import { USUAL_BLOCK_PAPERS, usualBlock } from './routeEdit'
 import type { Stop } from './types'
 import './block.css'
 import './bundles.css'
@@ -36,28 +38,34 @@ interface Props {
 /**
  * The strip in another stop's banner for an apartment block still to come: 'Apartment block' with how many papers to throw there, and
  * the side it is on in the same arrow and word as the block's own banner, at that edge of the strip (a building when the side can't be
- * told). Teal, as the block's own banner is, so it is not taken for part of the stop the banner is for.
+ * told). Teal, as the block's own banner is, so it is not taken for part of the stop the banner is for. A block with the usual two papers
+ * (see `USUAL_BLOCK_PAPERS`) has a slimmer strip, with the count in a small badge: it is what nearly every block gets, so it need not stand out.
  */
 function BlockStrip({ stop, side }: { stop: Stop; side: 'left' | 'right' | null }) {
+  const small = usualBlock(stop)
   const marker = side ? (
     <div className="block-strip-side">
-      <Icon name={side === 'left' ? 'arrow-left' : 'arrow-right'} size={20} strokeWidth={2.8} />
+      <Icon name={side === 'left' ? 'arrow-left' : 'arrow-right'} size={small ? 16 : 20} strokeWidth={2.8} />
       {SIDE_SHORT[side]}
     </div>
   ) : (
     <div className="block-strip-glyph">
-      <svg className="icon" width={22} height={22} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false" dangerouslySetInnerHTML={{ __html: BLOCK_GLYPH }} />
+      <svg className="icon" width={small ? 18 : 22} height={small ? 18 : 22} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false" dangerouslySetInnerHTML={{ __html: BLOCK_GLYPH }} />
     </div>
   )
   return (
-    <div className={`block-strip${side === 'right' ? ' right' : ''}`}>
+    <div className={`block-strip${small ? ' small' : ''}${side === 'right' ? ' right' : ''}`}>
       {side !== 'right' && marker}
       <div className="block-strip-title">Apartment block</div>
-      {!!stop.qty && (
-        <div className="block-strip-papers">
-          <span className="block-strip-count">{stop.qty}</span>
-          <span className="block-strip-unit">{stop.qty === 1 ? 'paper' : 'papers'}</span>
-        </div>
+      {small ? (
+        <span className="block-strip-badge">{plural(USUAL_BLOCK_PAPERS, 'paper', 'papers')}</span>
+      ) : (
+        !!stop.qty && (
+          <div className="block-strip-papers">
+            <span className="block-strip-count">{stop.qty}</span>
+            <span className="block-strip-unit">{stop.qty === 1 ? 'paper' : 'papers'}</span>
+          </div>
+        )
       )}
       {side === 'right' && marker}
     </div>
@@ -97,7 +105,9 @@ function BundleStrip({ stop, onDropped }: { stop: Stop; onDropped: () => void })
  *
  * An apartment block is told as 'Apartment block' with the side it is on, in the same arrow and word as a bundle drop's, and how many
  * papers to throw there in a big panel under its details, as a bundle drop's papers are beside its button: it is the count the driver
- * looks for. It has no button, as it is done by being passed, and no part of it takes a touch.
+ * looks for. That is for a block with a count other than the usual two (see `USUAL_BLOCK_PAPERS`): one with two, as nearly every block
+ * has, has a banner no taller than the other alerts, with '2 papers' in a small badge beside its name, as a bundle drop without its button
+ * has. It has no button, as it is done by being passed, and no part of it takes a touch. The label says the count, whatever it is.
  *
  * The distance changes as the driver approaches, and is hidden from a screen reader: the banner's own label says what it is for,
  * and each change of the distance would otherwise read the whole alert out again.
@@ -119,6 +129,8 @@ export function AlertBanner({ stops, pass = 1, ahead, side, waiting, onDropped, 
   const noThrow = stop.type === 'nothrow'
   const request = stop.type === 'request'
   const block = stop.type === 'block'
+  // A block with the usual two papers has a banner the height of the others, with the count in a badge and no panel.
+  const usual = block && usualBlock(stop)
   // A block's own banner already has its papers: any other has room made for a block in it.
   const strip = block ? undefined : blockAhead
   const { title, name, address, papers, number } = alertText(stop)
@@ -127,7 +139,7 @@ export function AlertBanner({ stops, pass = 1, ahead, side, waiting, onDropped, 
   const ask = stop.type === 'bundle' && !!onDropped
   // Another stop's banner with a bundle's alert up carries its button: a bundle's own has it already.
   const carried = stop.type === 'bundle' ? undefined : bundleUp
-  const label = [alertSpeech(stops, side), ...(strip ? [alertSpeech([strip.stop], strip.side)] : []), ...(carried ? [alertSpeech([carried], null)] : [])].join(' ')
+  const label = [alertSpeech(stops, side, true), ...(strip ? [alertSpeech([strip.stop], strip.side, true)] : []), ...(carried ? [alertSpeech([carried], null)] : [])].join(' ')
   const layout = platesLayout(stops.length, PLATES_PER_LINE)
   const marker = side ? (
     <div className="stop-alert-side">
@@ -181,7 +193,7 @@ export function AlertBanner({ stops, pass = 1, ahead, side, waiting, onDropped, 
               <span className={address ? (request ? 'stop-alert-name two' : 'stop-alert-name one') : 'stop-alert-name'}>{where}</span>
               {address && <span className="stop-alert-address">{address}</span>}
             </div>
-            {papers && !ask && !block && <span className="stop-alert-qty">{papers}</span>}
+            {papers && !ask && (!block || usual) && <span className="stop-alert-qty">{papers}</span>}
           </div>
         )}
       </div>
@@ -190,13 +202,13 @@ export function AlertBanner({ stops, pass = 1, ahead, side, waiting, onDropped, 
   )
   return (
     <div
-      className={`stop-alert ${noThrow ? 'red' : request ? 'purple' : block ? 'teal' : 'blue'}${side === 'right' ? ' right' : ''}${row ? ' row' : ''}${layout.lines > 1 ? ' tall' : ''}${ask ? ' ask' : ''}${strip || carried ? ' with-block' : ''}`}
+      className={`stop-alert ${noThrow ? 'red' : request ? 'purple' : block ? 'teal' : 'blue'}${usual ? ' small' : ''}${side === 'right' ? ' right' : ''}${row ? ' row' : ''}${layout.lines > 1 ? ' tall' : ''}${ask ? ' ask' : ''}${strip || carried ? ' with-block' : ''}`}
       role="alert"
       aria-label={label}
     >
-      {ask ? <div className="stop-alert-body">{body}</div> : block || strip || carried ? <div className="block-body">{body}</div> : body}
+      {ask ? <div className="stop-alert-body">{body}</div> : (block && !usual) || strip || carried ? <div className="block-body">{body}</div> : body}
       {strip && <BlockStrip stop={strip.stop} side={strip.side} />}
-      {block && papers && (
+      {block && papers && !usual && (
         <div className="block-papers">
           <span className="block-count">{stop.qty}</span> <span className="block-unit">{stop.qty === 1 ? 'paper' : 'papers'}</span>
         </div>

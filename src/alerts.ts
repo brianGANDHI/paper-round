@@ -1,9 +1,9 @@
 import { plural } from './format'
 import { bearing, byPosition, haversine, LATERAL_SLACK_M, occurrences, placedZone, sideAt, stopSide, type Occurrence } from './geo'
 import { slackFor } from './resume'
-import { houseNumber, MAX_STOP_OFFSET_M, withoutNumber } from './routeEdit'
+import { houseNumber, MAX_STOP_OFFSET_M, usualBlock, withoutNumber } from './routeEdit'
 import { sideWords } from './sideVoice'
-import type { CourtLeg, Pt, Route, Side, Stop } from './types'
+import type { CourtLeg, Pt, Route, Side, Stop, StopType } from './types'
 
 /** How near a stop you have to be, in metres, for its alert to come up. The driver picks one of these. */
 export const ALERT_DISTANCES = [10, 20, 30, 40, 50, 60] as const
@@ -154,9 +154,11 @@ export function planSpeech(
  * houses, all their numbers, in order. `stops` is one stop, or a row of no-throw houses.
  *
  * An apartment block is told with how many papers to throw there and then which side of the road it is on, which is `side` (left out
- * when it can't be told, and for every other kind of stop): "Apartment block, 12 papers, port." With no count it is "Apartment block, port."
+ * when it can't be told, and for every other kind of stop): "Apartment block, 12 papers, port." With no count it is "Apartment block, port.",
+ * and so it is with the usual two (see `USUAL_BLOCK_PAPERS`), as nearly every block gets two and the count would only be one more thing to
+ * hear. `everyCount`, for the banner's label, which says all the banner shows, says the two as well.
  */
-export function alertSpeech(stops: Stop[], side: RoadSide | null = null): string {
+export function alertSpeech(stops: Stop[], side: RoadSide | null = null, everyCount = false): string {
   const first = stops[0]
   if (!first) return ''
   const name = spokenName
@@ -169,7 +171,10 @@ export function alertSpeech(stops: Stop[], side: RoadSide | null = null): string
   }
   const who = name(first)
   if (first.type === 'request') return `Special request${who ? `, ${who}` : ''}.${first.note ? ` ${first.note}.` : ''}`
-  if (first.type === 'block') return `Apartment block${who ? `, ${who}` : ''}${first.qty ? `, ${plural(first.qty, 'paper', 'papers')}` : ''}${side ? `, ${sideWords(side).toLowerCase()}` : ''}.`
+  if (first.type === 'block') {
+    const count = first.qty && (everyCount || !usualBlock(first)) ? `, ${plural(first.qty, 'paper', 'papers')}` : ''
+    return `Apartment block${who ? `, ${who}` : ''}${count}${side ? `, ${sideWords(side).toLowerCase()}` : ''}.`
+  }
   return `Bundle drop${who ? `, ${who}` : ''}${first.qty ? `, ${plural(first.qty, 'paper', 'papers')}` : ''}.`
 }
 
@@ -201,6 +206,13 @@ export const firstLeg = (first: Pick<Occurrence, 'idx' | 'alt' | 'altAt' | 'at'>
   first.alt !== undefined && (first.altAt ?? Infinity) < first.at - EARLIER_M ? first.alt : first.idx
 
 /**
+ * Whether a kind of stop is told of only where the side of the road it is on is thrown: a no-throw house, which means nothing where no paper is
+ * thrown at it, and an apartment block, whose papers are thrown from that side (see `quietReason`). A bundle drop and a special request have
+ * nothing to do with what is thrown, and alert wherever they are.
+ */
+export const quietable = (type: StopType): boolean => type === 'nothrow' || type === 'block'
+
+/**
  * The side of the road a stop is on as the route passes it along segment `idx`: see `alertSide`, which says which segment that is. A side
  * picked by hand is the side as you drive past the stop the first time, so it is told against the leg of the stop's first pass (in `occs`)
  * that the route reaches first (see `firstLeg`), never against `o.idx`, and `alertable` can put a house at a turn-round on the other leg of its pass.
@@ -225,11 +237,12 @@ function sideOnLeg(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrenc
  * Which side of the road a stop is on as the route passes it this time: the left or right of the way
  * you are driving. A side picked by hand wins, and swaps on a pass the other way along the street.
  * Otherwise it is worked out from where the stop sits beside the route. A no-throw house right on
- * the line falls back to the side the route throws on there, since that is the side it matters on.
+ * the line falls back to the side the route throws on there, since that is the side it matters on. An apartment block does not: its
+ * side is said with its alert, so one whose side can't be told is said with none, and it alerts on Port, Starboard and Both alike.
  * Null when none of these can say.
  *
- * A no-throw house at the turn-round of a court is passed on both legs by the one pass (see `Occurrence.alt`). It is on the left of one
- * leg and the right of the other. The side is that of the leg its alert is for (see `alertLeg`), so the alert shows the side thrown.
+ * A no-throw house or an apartment block at the turn-round of a court is passed on both legs by the one pass (see `Occurrence.alt`). It is on
+ * the left of one leg and the right of the other. The side is that of the leg its alert is for (see `alertLeg`), so the alert shows the side thrown.
  *
  * `occs` are all the occurrences of the route, as `occurrences` gives them, since a side picked by hand is told from the first pass of the
  * stop; `o` can be one of them, the same pass as `alertable` gives it, or as `keepAlertsAhead` keeps it on the leg ahead of the driver.
@@ -239,16 +252,16 @@ export function alertSide(route: Pick<Route, 'points' | 'sideChanges'>, occs: Oc
 }
 
 /**
- * Which leg of the route a no-throw house's alert is for, on this pass: the segment the pass is on (`o.idx`), unless the house is at the
- * turn-round of a court (see `Occurrence.alt`) and is thrown on the other leg only, or on both and the other comes first along the route.
- * The house is quiet only when it is quiet on both legs (see `quietReason`), and its alert must come before the driver is beside it where
- * a paper would be thrown at it, so it is timed and shown on that leg: thrown right both ways, a house on the right going in that is
- * nearer the way back is still told of on the way in. Every other stop, and a house that alerts on neither leg, keeps `o.idx`. The leg
+ * Which leg of the route a no-throw house's or an apartment block's alert is for, on this pass: the segment the pass is on (`o.idx`), unless
+ * the stop is at the turn-round of a court (see `Occurrence.alt`) and is thrown on the other leg only, or on both and the other comes first
+ * along the route. The stop is quiet only when it is quiet on both legs (see `quietReason`), and its alert must come before the driver is
+ * beside it where a paper would be thrown, so it is timed and shown on that leg: thrown right both ways, a house on the right going in that
+ * is nearer the way back is still told of on the way in. Every other stop, and one that is thrown on neither leg, keeps `o.idx`. The leg
  * is the same whether the pass is as `occurrences` gives it or as `alertable` gives it, put on that leg. A pass `keepAlertsAhead` kept on the
  * leg ahead of the driver has no other leg, so it is that one.
  */
 function alertLeg(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], o: Occurrence): number {
-  if (o.alt === undefined || o.stop.type !== 'nothrow' || legReason(route, occs, o, o.alt) !== null) return o.idx
+  if (o.alt === undefined || !quietable(o.stop.type) || legReason(route, occs, o, o.alt) !== null) return o.idx
   return legReason(route, occs, o, o.idx) !== null || (o.altAt ?? o.at) < o.at - EARLIER_M ? o.alt : o.idx
 }
 
@@ -258,26 +271,26 @@ export const inTransit = (route: Pick<Route, 'sideChanges'>, o: Occurrence): boo
 /** Whether a stop is off the route: too far from it to be along it, as stops placed on the map used to have to be. */
 export const isOffRoute = (o: Pick<Occurrence, 'off'>): boolean => o.off > MAX_STOP_OFFSET_M
 
-/** Why a no-throw house stays quiet on a pass of the route: nothing is thrown there at all, or it is on the side of the road that isn't thrown. */
+/** Why a no-throw house or an apartment block stays quiet on a pass of the route: nothing is thrown there at all, or it is on the side of the road that isn't thrown. */
 export type QuietReason = 'transit' | 'otherSide'
 
 /**
- * How far from the route, in metres, a no-throw house can be and still be kept quiet, at the shortest alert distance
- * (`ALERT_DISTANCES[0]`). A house further than this alerts whatever is thrown, since it already alerts by where the driver is (see
+ * How far from the route, in metres, a no-throw house or an apartment block can be and still be kept quiet, at the shortest alert distance
+ * (`ALERT_DISTANCES[0]`). One further than this alerts whatever is thrown, since it already alerts by where the driver is (see
  * `byPosition`), and that has nothing to do with a stretch of the route or a side of its road. This is the reach the functions below
  * take when they are not given one; the reach for the alert distance the driver chose is `quietReachFor`.
  */
 export const QUIET_REACH_M = ALERT_DISTANCES[0] + LATERAL_SLACK_M
 
 /**
- * How far from the route a no-throw house can be and still be kept quiet, at an alert distance: the distance at which the house is met
- * by where the driver is instead of along the route (see `byPosition`). Any house met along the route is judged by its stretch and side, so
- * a house that is quiet is never one that would alert by position, at any alert distance the driver can choose, and a house 40 to 70 m
+ * How far from the route a no-throw house or an apartment block can be and still be kept quiet, at an alert distance: the distance at which
+ * it is met by where the driver is instead of along the route (see `byPosition`). Any stop met along the route is judged by its stretch and
+ * side, so one that is quiet is never one that would alert by position, at any alert distance the driver can choose, and a house 40 to 70 m
  * back from the road is no longer voiced on the side that isn't thrown, nor all through a transit stretch.
  */
 export const quietReachFor = (distance: AlertDistance): number => distance + LATERAL_SLACK_M
 
-/** Whether a stretch of the route is thrown, and which side the stop is on, for one leg of the route past a no-throw house: why it is quiet there, or null when it alerts. */
+/** Whether a stretch of the route is thrown, and which side the stop is on, for one leg of the route past a no-throw house or an apartment block: why it is quiet there, or null when it alerts. */
 function legReason(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], o: Occurrence, idx: number): QuietReason | null {
   const thrown = sideAt(route, idx)
   if (thrown === 'transit') return 'transit'
@@ -287,40 +300,58 @@ function legReason(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrenc
 }
 
 /**
- * Why a no-throw house stays quiet on this pass of the route, or null when it alerts. It stays quiet where nothing is
- * thrown at all (a transit stretch), and where only one side is thrown when the house is on the other side of the road:
- * a house on the left means nothing on a stretch thrown to the right. Where both sides are thrown it alerts. So it does
- * when its side can't be told (better an alert that wasn't needed than a missed house), and when it is further from the
- * route than `reachM` (`quietReachFor` the alert distance; `QUIET_REACH_M` when none is given), where it is met by where the driver is
- * rather than along a stretch of the route. The side is the one the alert shows (see `alertSide`): as the route passes the house this
- * time, a side picked by hand included, so on a street driven twice the same house can be quiet on one pass and alert on the other.
- * A bundle drop, a special request and an apartment block are never quiet, as they have nothing to do with what is thrown.
+ * Why a no-throw house or an apartment block is quiet on this pass of the route by what is thrown there, or null where its side is thrown.
+ * It is quiet where nothing is thrown at all (a transit stretch), and where only one side is thrown and it is on the other side of the road:
+ * a house on the left means nothing on a stretch thrown to the right, and a block on the left gets its papers on the pass that throws the
+ * left. Where both sides are thrown it is not. Nor is it when its side can't be told (better an alert that wasn't needed than a missed house),
+ * nor when it is further from the route than `reachM` (`quietReachFor` the alert distance; `QUIET_REACH_M` when none is given), where it is
+ * met by where the driver is rather than along a stretch of the route. The side is the one the alert shows (see `alertSide`): as the route
+ * passes the stop this time, a side picked by hand included, so on a street driven twice the same stop can be quiet on one pass and not on the
+ * other. A bundle drop and a special request are never quiet, as they have nothing to do with what is thrown.
  *
- * A house at the turn-round of a court is passed on both legs by one pass (see `Occurrence.alt`) and is quiet only when it is quiet on
- * both: on the way in it is on the right and on the way out the left, so thrown right on both it must alert, once.
+ * A stop at the turn-round of a court is passed on both legs by one pass (see `Occurrence.alt`) and is quiet only when it is quiet on both: on
+ * the way in it is on the right and on the way out the left, so thrown right on both it must alert, once.
  *
- * `occs` are all the occurrences of the route, not just those that alert, since a side picked by hand is told from the
- * first pass of the stop.
+ * This is the side alone: an apartment block on no side thrown on any pass alerts on its first all the same (see `quietReason`).
  */
-export function quietReason(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], o: Occurrence, reachM: number = QUIET_REACH_M): QuietReason | null {
-  if (o.stop.type !== 'nothrow' || o.off > reachM) return null
+export function quietByThrow(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], o: Occurrence, reachM: number = QUIET_REACH_M): QuietReason | null {
+  if (!quietable(o.stop.type) || o.off > reachM) return null
   const reason = legReason(route, occs, o, o.idx)
   if (reason === null || o.alt === undefined) return reason
   return legReason(route, occs, o, o.alt) === null ? null : reason
 }
 
 /**
- * The stops worth an alert: those that are not quiet (see `quietReason`). A no-throw house means nothing on a stretch
- * where nothing is thrown at all, nor on the side of the road that isn't thrown, so it stays quiet there, if it is near enough
- * the route for that to be said (`reachM`, see `quietReachFor`). A bundle drop, a special request and an apartment block still alert. Each
- * time the route passes a house is judged on its own, so a house can have some passes that alert and some that don't;
- * the keys are those of `occurrences`, and don't change with which of them alert. `occs` are all the occurrences of the
- * route, and the result is in route order.
+ * Why a no-throw house or an apartment block stays quiet on this pass of the route, or null when it alerts: quiet where its side is not
+ * thrown, on a transit stretch or on the side of the road that isn't thrown (see `quietByThrow`).
  *
- * A no-throw house at the turn-round of a court is passed on both legs by one pass, and its alert is for the leg it is thrown on, the first
- * of them when it is thrown on both (see `alertLeg`). That need not be the leg nearest it, which is the one `occurrences` gives, so here the
- * pass is put on that leg: `idx` and `at` are the leg's, and `alt` and `altAt` the other's. Everything that times an alert from `at` (its
- * zone, the banner's distance, the voice, the round's catch-up and a start part way) then times it where the paper would be thrown.
+ * An apartment block that is on no side thrown on any pass (on transit, or on the side not thrown, every time the route passes it) still alerts
+ * once, on its first pass (the one keyed by the stop's own id), with its own side: it has papers to be thrown, and as no pass throws its side,
+ * its side is likely wrong, or the side of a stretch is. The Stops list shows it in orange (see `quietText`). Where a change of side part way
+ * through a round leaves it so with its first pass behind the car, its alert is kept on the next place the route passes it (see
+ * `keepAlertsAhead`). A no-throw house quiet on every pass stays so.
+ *
+ * `occs` are all the occurrences of the route, not just those that alert, since a side picked by hand is told from the
+ * first pass of the stop, and a block's other passes say whether its first must alert.
+ */
+export function quietReason(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], o: Occurrence, reachM: number = QUIET_REACH_M): QuietReason | null {
+  const reason = quietByThrow(route, occs, o, reachM)
+  if (reason === null || o.stop.type !== 'block' || o.key !== o.stop.id) return reason
+  return occs.every((x) => x.stop.id !== o.stop.id || quietByThrow(route, occs, x, reachM) !== null) ? null : reason
+}
+
+/**
+ * The stops worth an alert: those that are not quiet (see `quietReason`). A no-throw house means nothing on a stretch where nothing is
+ * thrown at all, nor on the side of the road that isn't thrown, and an apartment block's papers are thrown on the pass that throws its side,
+ * so each stays quiet there, if it is near enough the route for that to be said (`reachM`, see `quietReachFor`); a block on no side thrown on
+ * any pass alerts on its first. A bundle drop and a special request still alert. Each time the route passes a stop is judged on its own, so a
+ * stop can have some passes that alert and some that don't; the keys are those of `occurrences`, and don't change with which of them alert.
+ * `occs` are all the occurrences of the route, and the result is in route order.
+ *
+ * A no-throw house or an apartment block at the turn-round of a court is passed on both legs by one pass, and its alert is for the leg it is
+ * thrown on, the first of them when it is thrown on both (see `alertLeg`). That need not be the leg nearest it, which is the one `occurrences`
+ * gives, so here the pass is put on that leg: `idx` and `at` are the leg's, and `alt` and `altAt` the other's. Everything that times an alert
+ * from `at` (its zone, the banner's distance, the voice, the round's catch-up and a start part way) then times it where the paper would be thrown.
  */
 export function alertable(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], reachM: number = QUIET_REACH_M): Occurrence[] {
   return occs
@@ -330,8 +361,37 @@ export function alertable(route: Pick<Route, 'points' | 'sideChanges'>, occs: Oc
 }
 
 /**
+ * Whether a pass that alerts does so only because its stop is an apartment block on no side thrown on any pass (see `quietReason`): the
+ * block's first pass, quiet by what is thrown on its leg, and on the other leg too at the turn-round of a court. `o` is met along the route
+ * (see `byPosition`), as one met by where the driver is alerts whatever is thrown. `allOccs` are all the occurrences of the route.
+ */
+function unthrownPass(route: Pick<Route, 'points' | 'sideChanges'>, allOccs: Occurrence[], o: Occurrence): boolean {
+  return (
+    o.stop.type === 'block' &&
+    o.key === o.stop.id &&
+    legReason(route, allOccs, o, o.idx) !== null &&
+    (o.alt === undefined || legReason(route, allOccs, o, o.alt) !== null)
+  )
+}
+
+/**
+ * The first place after `after` metres along the route where the route passes the stop of `o`, on either leg of a pass at the turn-round of a
+ * court, as a pass with `o`'s key: that leg's `idx` and `at`, and no `alt`. Null when the route passes it nowhere after that. For an apartment
+ * block on no side thrown whose first pass is behind the car (see `keepAlertsAhead`).
+ */
+function passAfter(allOccs: readonly Occurrence[], o: Occurrence, after: number): Occurrence | null {
+  let next: Occurrence | null = null
+  for (const x of allOccs) {
+    if (x.stop.id !== o.stop.id) continue
+    const legs: [number, number][] = [[x.idx, x.at], ...(x.alt !== undefined && x.altAt !== undefined ? [[x.alt, x.altAt] as [number, number]] : [])]
+    for (const [idx, at] of legs) if (at > after && (!next || at < next.at)) next = { key: o.key, stop: o.stop, off: o.off, idx, at }
+  }
+  return next
+}
+
+/**
  * The passes to alert for after the route changes part way through a round, and the keys of those to count as done. A change of throw side
- * can move a no-throw house's alert from one leg of its pass at the turn-round of a court to the other (see `alertLeg`): thrown right both
+ * can move a no-throw house's (or an apartment block's) alert from one leg of its pass at the turn-round of a court to the other (see `alertLeg`): thrown right both
  * ways, a house on the left going in alerts on the way back; changed to Both at the tip, it is thrown on both legs and `alertable` times it
  * on the first, which the car has gone by. Its key is the same, so it would count as neither done nor new, never come up, and leave the
  * round unfinished, though the car is still to pass it on the way back with its side thrown.
@@ -351,13 +411,21 @@ export function alertable(route: Pick<Route, 'points' | 'sideChanges'>, occs: Oc
  * as done), and one whose alert moved there. Being behind the car, neither would come up again, so the round could never finish without
  * them. Those already done are left to the caller. A pass met by where the driver is (see `byPosition`) has no leg and is neither.
  *
- * A no-throw house of either kind whose other leg the driver has not passed, but that is quiet on that leg (see `quietReason`), is left out
+ * A no-throw house or an apartment block of either kind whose other leg the driver has not passed, but that is quiet on that leg (see `quietReason`), is left out
  * of the result instead of being done: the car is still to pass it there, but with its side not thrown, so it has nothing to tell of. Left
  * out, it does not hold up the round (see `roundCounts`); counted done, it would stay done, and a later change that throws that leg again
  * (taking the change back with Undo, or changing the side back) would have it never come up, though the car passes it with its side
  * thrown. Left out, it comes back with that change as a pass that did not alert before, and alerts on that leg ahead of the car, whether
  * the change throws it there alone or on the leg gone by too (as changing the side back from the last turn on does at the tip, which
  * leaves the way in as it is). One with both legs behind the driver is done.
+ *
+ * An apartment block that a change leaves on no side thrown on any pass alerts on its first pass anyway (see `quietReason`), and that pass
+ * can be behind the car: the street up was thrown the other side, and the change is to the way back, the one pass that threw its side. Done
+ * there, the block would go by this round with no alert at all, though its side, or a stretch's, is likely wrong and it has papers to be
+ * thrown. So its alert is kept on the next place the route passes it that is not yet behind the car (the other leg of a court, or its next
+ * pass), with the first pass's key, no `alt`, and that place's `idx` and `at` (see `passAfter`): it alerts once this round, and once driven
+ * past there, its first pass is done, and so are its others (see blockPasses.ts). One with no pass still ahead is done. Taking the change
+ * back puts its alerts back as they were.
  *
  * Given its own result as `occs` it gives the same again, so the passes can be worked out where the route changes and the keys done where
  * they are counted. What it made of the passes is kept with the round (see `courtLegsOf`), and goes on from there when the round is carried
@@ -381,7 +449,7 @@ export function keepAlertsAhead(
     const legAhead =
       (prev === undefined || prev >= along) &&
       o.at < along &&
-      o.stop.type === 'nothrow' &&
+      quietable(o.stop.type) &&
       o.alt !== undefined &&
       o.altAt !== undefined &&
       o.altAt >= along &&
@@ -391,16 +459,48 @@ export function keepAlertsAhead(
       return [{ ...pass, idx: alt as number, at: altAt as number }]
     }
     if (o.at < goneBy && (prev === undefined || prev >= goneBy)) {
+      // An apartment block on no side thrown alerts on its first pass anyway, as its side is likely wrong: behind the car, it is told of where
+      // the route passes it next instead, so the block that most needs checking does not go by this round with no alert at all.
+      const next = unthrownPass(route, allOccs, o) ? passAfter(allOccs, o, goneBy) : null
+      if (next) return [next]
       // Quiet on the leg still ahead, it has nothing to tell of now, but the car has yet to pass it there. So it is left out, not done:
       // counted done, a change that throws that leg again (an Undo) would find it done, and the car would pass it in silence.
       const quietAhead =
-        o.stop.type === 'nothrow' && o.alt !== undefined && o.altAt !== undefined && o.altAt >= along && legReason(route, allOccs, o, o.alt) !== null
+        quietable(o.stop.type) && o.alt !== undefined && o.altAt !== undefined && o.altAt >= along && legReason(route, allOccs, o, o.alt) !== null
       if (quietAhead) return []
       done.push(o.key)
     }
     return [o]
   })
   return { occs: kept.sort((a, b) => a.at - b.at), done }
+}
+
+/**
+ * The passes to alert for after a restart from `along` metres along the route (a skip, a carry-on, a start part way): `occs`, with the alert of an
+ * apartment block on no side thrown on any pass kept on the next place the route passes it, when its first pass, the only one it alerts on (see
+ * `quietReason`), ends more than the slack for the zones (see `slackFor`) before the spot. The restart writes that pass off unseen, and a skip is not
+ * a pass of the block: done there, it would go by this round with no alert at all. So it is kept as `keepAlertsAhead` keeps it after a change of side
+ * (see `passAfter`), and alerts once, there. Not one whose pass is among `passed` (driven past with its alert up, see blockPasses.ts), nor one met by
+ * where the driver is. The same `occs` back when nothing moves; otherwise in route order.
+ */
+export function keepUnthrownAhead(
+  route: Pick<Route, 'points' | 'sideChanges'>,
+  allOccs: Occurrence[],
+  occs: Occurrence[],
+  along: number,
+  radius: Record<Stop['type'], number>,
+  passed: ReadonlySet<string>,
+): Occurrence[] {
+  const goneBy = along - slackFor(radius)
+  let moved = false
+  const kept = occs.map((o) => {
+    if (o.stop.type !== 'block' || o.at >= goneBy || passed.has(o.key) || byPosition(o, radius) || !unthrownPass(route, allOccs, o)) return o
+    const next = passAfter(allOccs, o, goneBy)
+    if (!next) return o
+    moved = true
+    return next
+  })
+  return moved ? kept.sort((a, b) => a.at - b.at) : occs
 }
 
 /**
@@ -432,10 +532,16 @@ export function courtLegsOf(fresh: readonly Occurrence[], occs: readonly Occurre
  * on the route after *Continue Round* then puts a house the driver is between the two legs of, which alerts on the leg ahead, there (see
  * `legsOnResume`).
  *
- * An entry is followed only while it still fits the pass: `out` for a no-throw house met along the route (see `byPosition`) whose alert is
+ * An entry is followed only while it still fits the pass: `out` for a no-throw house or an apartment block met along the route (see `byPosition`) whose alert is
  * on the earlier leg of its pass and that is quiet on the later one, and `ahead` for one thrown on the later one. One that does not (the
  * route or the alert distance changed since, or the route no longer has that pass) is let go, and the pass is as `fresh` has it. With
  * nothing to follow it gives `fresh` itself.
+ *
+ * `ahead` for an apartment block on no side thrown on any pass, whose first pass a change of side or a restart left behind the car (see
+ * `keepAlertsAhead` and `keepUnthrownAhead`), is followed while the block is still on no side thrown, and puts its alert on the next place
+ * the route passes it after its first pass and after the slack for the zones (see `slackFor`) before `startM`, where the round was last
+ * started, skipped or carried on from (see `passAfter`). That is where a restart kept it, and where `keepAlertsAhead` kept it, unless the car
+ * was past that place too when the side changed: then it is behind where the round carries on from, as a pass the car has gone by.
  */
 export function resumedLegs(
   route: Pick<Route, 'points' | 'sideChanges'>,
@@ -443,12 +549,21 @@ export function resumedLegs(
   fresh: Occurrence[],
   legs: Readonly<Record<string, CourtLeg>> | undefined,
   radius: Record<Stop['type'], number>,
+  startM = 0,
 ): Occurrence[] {
   const marks = new Map(Object.entries(legs ?? {}))
+  const goneBy = startM - slackFor(radius)
   let followed = false
   const kept = fresh.flatMap((o) => {
     const mark = marks.get(o.key)
-    const later = o.stop.type === 'nothrow' && !byPosition(o, radius) && o.alt !== undefined && o.altAt !== undefined && o.altAt > o.at
+    // An apartment block on no side thrown, kept on a later pass of it by a change of side or a restart that left its first behind the car (see
+    // `keepAlertsAhead` and `keepUnthrownAhead`): a restart kept it on its first pass after the spot, which may not be its second.
+    const unthrown = mark === 'ahead' && !byPosition(o, radius) && unthrownPass(route, allOccs, o) ? passAfter(allOccs, o, Math.max(o.at, goneBy)) : null
+    if (unthrown) {
+      followed = true
+      return [unthrown]
+    }
+    const later = quietable(o.stop.type) && !byPosition(o, radius) && o.alt !== undefined && o.altAt !== undefined && o.altAt > o.at
     if (!mark || !later) return [o]
     const quiet = legReason(route, allOccs, o, o.alt as number) !== null
     if (quiet !== (mark === 'out')) return [o]
@@ -462,7 +577,7 @@ export function resumedLegs(
 
 /**
  * The passes the round alerts for from the first fix on the route after *Continue Round*, worked out once, at that fix: `occs` (as
- * `resumedLegs` gave them), with a no-throw house at the head of a court whose two legs the driver is between put on the leg ahead. A house
+ * `resumedLegs` gave them), with a no-throw house (or an apartment block) at the head of a court whose two legs the driver is between put on the leg ahead. A house
  * thrown on both legs of its pass is timed on the first (see `alertable`). Carried on after the car has gone by it there, whether it was
  * up when the screen was left or not (left on the way in, carried on past the tip), it would never come up again: the car would pass it
  * coming back with its side thrown and no alert, and the round could not finish.
@@ -490,7 +605,7 @@ export function legsOnResume(
   const kept = occs.map((o) => {
     const legAhead =
       !handled.has(o.key) &&
-      o.stop.type === 'nothrow' &&
+      quietable(o.stop.type) &&
       !byPosition(o, radius) &&
       o.alt !== undefined &&
       o.altAt !== undefined &&
@@ -511,10 +626,13 @@ export function legsOnResume(
  * is said only once the side thrown where the driver is includes the side the house is on: never on a transit stretch, and on a Port or
  * Starboard stretch only for a house on that side, so the houses of the stretch after a change of side wait until the driver is on it. Both
  * covers either side, and a house whose side can't be told is said, to be safe. A house met by where the driver is (see `byPosition`) is
- * said whatever is thrown, as it is on no stretch of the route. A bundle drop, a special request and an apartment block are always said.
+ * said whatever is thrown, as it is on no stretch of the route. An apartment block waits in the same way, as its papers are thrown from
+ * its side, except one that alerts though its side is not thrown there (on no side thrown on any pass, see `quietReason`): there is no
+ * stretch for it to wait for, so it is said as it comes up. A bundle drop and a special request are always said.
  */
 export function voiceable(route: Pick<Route, 'points' | 'sideChanges'>, allOccs: Occurrence[], o: Occurrence, thrownNow: Side, radius: Record<Stop['type'], number>): boolean {
-  if (o.stop.type !== 'nothrow' || byPosition(o, radius)) return true
+  if (!quietable(o.stop.type) || byPosition(o, radius)) return true
+  if (o.stop.type === 'block' && legReason(route, allOccs, o, alertLeg(route, allOccs, o)) !== null) return true
   if (thrownNow === 'transit') return false
   if (thrownNow === 'both') return true
   const side = alertSide(route, allOccs, o)
@@ -539,23 +657,62 @@ export function onlyInTransit(route: Pick<Route, 'sideChanges'>, occs: Occurrenc
   return passes.length > 0 && passes.every((o) => o.off <= reachM && inTransit(route, o))
 }
 
-/** For each time the route passes a stop, in route order: why a no-throw house is quiet there, or null where it alerts. */
+/**
+ * For each time the route passes a stop, in route order: why a no-throw house or an apartment block is quiet there by what is thrown (see
+ * `quietByThrow`), or null where its side is thrown. A block that is quiet on every pass still alerts on its first (see `quietReason`), which
+ * `quietText` says.
+ */
 export function stopQuietReasons(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], stopId: string, reachM: number = QUIET_REACH_M): (QuietReason | null)[] {
-  return occs.filter((o) => o.stop.id === stopId).map((o) => quietReason(route, occs, o, reachM))
+  return occs.filter((o) => o.stop.id === stopId).map((o) => quietByThrow(route, occs, o, reachM))
+}
+
+/**
+ * The ids of the apartment blocks that are on no side thrown on any pass of the route (and are passed at least once): on a transit stretch or on
+ * the side of the road that isn't thrown, every time. Each alerts on its first pass anyway (see `quietReason`), and is shown in orange in the
+ * Stops list. `occs` are all the occurrences of the route.
+ */
+export function unthrownBlockIds(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], reachM: number = QUIET_REACH_M): Set<string> {
+  const unthrown = new Map<string, boolean>()
+  for (const o of occs) if (o.stop.type === 'block') unthrown.set(o.stop.id, (unthrown.get(o.stop.id) ?? true) && quietByThrow(route, occs, o, reachM) !== null)
+  return new Set([...unthrown].filter(([, none]) => none).map(([id]) => id))
+}
+
+/** The apartment blocks among `added` that are on no side thrown on any pass of the route that includes them (see `unthrownBlockIds`). */
+export function unthrownBlocks(route: Pick<Route, 'points' | 'sideChanges' | 'stops'>, added: Stop[], reachM: number = QUIET_REACH_M): Stop[] {
+  const ids = unthrownBlockIds(route, occurrences(route), reachM)
+  return added.filter((s) => ids.has(s.id))
+}
+
+/**
+ * What to tell the driver when that many apartment blocks were just added on no side thrown (see `unthrownBlocks`), of `added` stops added at
+ * once (as many as are on no side thrown when it is not given): "It" when one was added, and "1 of them" when it is one of several, as
+ * `sideNote` says it. Empty when there are none.
+ */
+export function unthrownNote(count: number, added: number = count): string {
+  if (count === 0) return ''
+  if (count > 1) return `${count} of them are never on a side you throw, so each alerts on its first pass anyway: check them in the list, where they are in orange.`
+  return `${added > 1 ? '1 of them' : 'It'} is never on a side you throw, so it alerts on its first pass anyway: check it in the list, where it is in orange.`
 }
 
 /** The passes in words, "2", "1 and 3", "1, 2 and 3". */
 const passList = (passes: number[]): string => (passes.length < 2 ? passes.join('') : `${passes.slice(0, -1).join(', ')} and ${passes[passes.length - 1]}`)
 
 /**
- * What the Stops list says of a no-throw house's alerts, given why it is quiet on each pass of the route (see
- * `stopQuietReasons`). Empty when it alerts on every pass. Quiet on all of them, it says why; quiet on some, it says on which.
+ * What the Stops list says of a no-throw house's or an apartment block's alerts, given why it is quiet on each pass of the route (see
+ * `stopQuietReasons`) and what kind of stop it is. Empty when its side is thrown on every pass. Quiet on all of them, it says why; quiet on
+ * some, it says on which. An apartment block quiet on all of them alerts on its first pass anyway (see `quietReason`), and is told so, with
+ * what to check: the list shows that in orange.
  */
-export function quietText(reasons: (QuietReason | null)[]): string {
+export function quietText(reasons: (QuietReason | null)[], type: StopType = 'nothrow'): string {
   const quiet = reasons.flatMap((reason, i) => (reason ? [{ reason, pass: i + 1 }] : []))
   if (quiet.length === 0) return ''
   const has = (reason: QuietReason) => quiet.some((q) => q.reason === reason)
   if (quiet.length === reasons.length) {
+    if (type === 'block') {
+      return has('otherSide')
+        ? 'never on a side you throw, so it alerts on its first pass anyway. Check its side.'
+        : 'only on transit, so it alerts on its first pass anyway. Check the throw side there.'
+    }
     if (!has('otherSide')) return 'in transit, so no alert'
     return has('transit') ? 'quiet here: in transit or you throw the other side' : 'quiet here: you throw the other side'
   }
@@ -664,13 +821,15 @@ export const HEAD_PASSED_M = 10
 /**
  * The alert to show among those queued: among those still ahead (or only just gone by), the nearest no-throw house, or else the
  * nearest bundle drop or special request, or else the nearest apartment block; and when everything is gone by, the no-throw house least
- * far behind, or else the other least far behind. A stop the driver has gone by does not outrank one that is still live, whatever it is: a
- * no-throw house just behind must not hide a bundle drop at the wheels, whose Dropped button is the only way to confirm it. `driven` is the
- * furthest the driver has got along the route, which doesn't go back, so a stop the driver has gone by isn't brought back by a wobble in
- * their position.
+ * far behind, or else the bundle drop or special request least far behind. A stop the driver has gone by does not outrank one that is still
+ * live, whatever it is: a no-throw house just behind must not hide a bundle drop at the wheels, whose Dropped button is the only way to
+ * confirm it. `driven` is the furthest the driver has got along the route, which doesn't go back, so a stop the driver has gone by isn't
+ * brought back by a wobble in their position.
  *
  * An apartment block gives way to every other live stop, as it is shown in their banners (see `bannerBlock`): so it never hides a bundle
- * drop's Dropped button or a special request's note, and its papers are on screen all the same.
+ * drop's Dropped button or a special request's note, and its papers are on screen all the same. Once it is gone by its banner goes, with
+ * nothing to do there and its papers thrown, rather than stay up until its zone is over (up to 60 m on): it stays in the queue, so leaving
+ * its zone still counts it done, but undefined is given when nothing else is queued.
  *
  * What still waits: a no-throw house that is live is the alert, so a bundle drop shows only while no house is live. One with a house
  * before it shows once that house is gone by (and again once the house's zone is over). One with a house at the same spot or after it
@@ -689,9 +848,10 @@ export function pickCurrent(queue: Occurrence[], driven: number, along: number, 
     const others = live.filter((o) => o.stop.type !== 'block')
     return nearest(others.length ? others : live)
   }
-  if (!queue.length) return undefined
-  const houses = queue.filter(isNoThrow)
-  return leastBehind(houses.length ? houses : queue)
+  const behind = queue.filter((o) => o.stop.type !== 'block')
+  if (!behind.length) return undefined
+  const houses = behind.filter(isNoThrow)
+  return leastBehind(houses.length ? houses : behind)
 }
 
 /** Whether a stop in the queue has been gone by, for counting those that are waiting. */
@@ -720,8 +880,9 @@ export function plateText(stop: Stop): { text: string; named: boolean } {
 
 /**
  * The ids of the no-throw houses that stay quiet on every time the route passes them (and are passed at least once): on a
- * stretch where nothing is thrown, or on the side of the road that isn't thrown. A house that alerts on any pass isn't one.
- * `occs` are all the occurrences of the route.
+ * stretch where nothing is thrown, or on the side of the road that isn't thrown. A house that alerts on any pass isn't one, and nor is
+ * an apartment block, which alerts on its first pass when it is on no side thrown (see `unthrownBlockIds`). `occs` are all the
+ * occurrences of the route.
  */
 export function quietHouseIds(route: Pick<Route, 'points' | 'sideChanges'>, occs: Occurrence[], reachM: number = QUIET_REACH_M): Set<string> {
   const allQuiet = new Map<string, boolean>()
@@ -733,12 +894,24 @@ export function quietHouseIds(route: Pick<Route, 'points' | 'sideChanges'>, occs
 export const quietNoThrows = (route: Pick<Route, 'points' | 'sideChanges' | 'stops'>, reachM: number = QUIET_REACH_M): number =>
   quietHouseIds(route, occurrences(route), reachM).size
 
-/** What to tell the driver about no-throw houses that will stay quiet. Empty when there are none. */
-export function quietNote(count: number): string {
-  if (count === 0) return ''
-  return count === 1
-    ? "1 no-throw house won't alert: it is on a transit stretch, or on the side you don't throw."
-    : `${count} no-throw houses won't alert: they are on transit stretches, or on the side you don't throw.`
+/**
+ * What to tell the driver about no-throw houses that will stay quiet, and apartment blocks on no side thrown (`blocks`, see
+ * `unthrownBlockIds`), which alert on their first pass anyway. Empty when there are none of either.
+ */
+export function quietNote(count: number, blocks = 0): string {
+  const houses =
+    count === 0
+      ? ''
+      : count === 1
+        ? "1 no-throw house won't alert: it is on a transit stretch, or on the side you don't throw."
+        : `${count} no-throw houses won't alert: they are on transit stretches, or on the side you don't throw.`
+  const flats =
+    blocks === 0
+      ? ''
+      : blocks === 1
+        ? '1 apartment block is never on a side you throw, so it alerts on its first pass anyway: it is in orange above.'
+        : `${blocks} apartment blocks are never on a side you throw, so each alerts on its first pass anyway: they are in orange above.`
+  return [houses, flats].filter(Boolean).join(' ')
 }
 
 /** The side a stop is on for each time the route passes it, in route order. */
@@ -777,10 +950,13 @@ export function stopsWithoutSide(route: Pick<Route, 'points' | 'sideChanges' | '
   )
 }
 
-/** What to tell the driver when that many houses were added without a side. Empty when there are none. */
-export function sideNote(count: number): string {
+/**
+ * What to tell the driver when that many houses were added without a side, of `added` stops added at once (as many as are without a side when
+ * it is not given): "it" when one was added, and "1 of them" when it is one of several, so it is clear the note is not of them all. Empty when
+ * there are none.
+ */
+export function sideNote(count: number, added: number = count): string {
   if (count === 0) return ''
-  return count === 1
-    ? "Which side of the road it is on couldn't be told, so tap Set side on it in the list."
-    : `Which side of the road ${count} of them are on couldn't be told, so tap Set side on each in the list.`
+  if (count > 1) return `Which side of the road ${count} of them are on couldn't be told, so tap Set side on each in the list.`
+  return `Which side of the road ${added > 1 ? '1 of them is' : 'it is'} on couldn't be told, so tap Set side on it in the list.`
 }

@@ -149,9 +149,11 @@ const placed = (offset: number, what: string) => (offset < 0 ? `${-offset} m bef
 describe('driving past an apartment block with a no-throw house near it, as the round screen does', () => {
   const house = (offset: number): Stop => ({ id: 'h', type: 'nothrow', pathIdx: 0, ...spot(-12, BLOCK_AT + offset) })
 
-  it('shows the block in its own banner from 40 m before it to 40 m past, with no house near', () => {
+  it('shows the block in its own banner from 40 m before it until it is gone by, with no house near, and not on to the end of its zone', () => {
     const log = drive('left', [block])
-    expect(log.filter((s) => s.banner === 'k').map((s) => s.y)).toEqual(Array.from({ length: 80 }, (_, i) => BLOCK_AT - 40 + i))
+    expect(log.filter((s) => s.banner === 'k').map((s) => s.y)).toEqual(Array.from({ length: GONE_BY - (BLOCK_AT - 40) }, (_, i) => BLOCK_AT - 40 + i))
+    // Gone by, nothing is up, though its zone runs on to 40 m past it.
+    expect(log.filter((s) => s.y >= GONE_BY && s.y <= BLOCK_AT + 40).every((s) => s.banner === undefined)).toBe(true)
     expect(log.some((s) => s.strip)).toBe(false)
   })
 

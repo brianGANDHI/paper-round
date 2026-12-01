@@ -195,8 +195,8 @@ interface ButtonsProps {
   onVoice: () => void
 }
 
-/** A plus or a minus, for the zoom buttons. */
-function ZoomGlyph({ plus }: { plus: boolean }) {
+/** A plus or a minus, for the zoom buttons (the round's, and Setup's). */
+export function ZoomGlyph({ plus }: { plus: boolean }) {
   return (
     <svg className="icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" aria-hidden="true" focusable="false">
       <line x1="5" y1="12" x2="19" y2="12" />

@@ -1,4 +1,4 @@
-import { alertable, QUIET_REACH_M } from './alerts'
+import { QUIET_REACH_M, quietByThrow } from './alerts'
 import { plural } from './format'
 import { occurrences } from './geo'
 import { formatDistance, PAINT_MIN_M, sections } from './routeEdit'
@@ -121,24 +121,26 @@ export function sideExtents(
   return { stretch: { startM, endM, side }, extents }
 }
 
-/** How many times each no-throw house alerts: once for every pass of it that is not quiet. A house that never alerts has no entry. */
-function alertsByHouse(route: Route, reachM: number): Map<string, number> {
-  const counts = new Map<string, number>()
-  for (const o of alertable(route, occurrences(route), reachM)) {
-    if (o.stop.type === 'nothrow') counts.set(o.stop.id, (counts.get(o.stop.id) ?? 0) + 1)
+/**
+ * How many times each no-throw house, and each apartment block, is on a side thrown: once for every pass of it that is not quiet by what
+ * is thrown (see `quietByThrow`), which for a house is every pass that alerts. A stop on no side thrown has no entry, though a block that
+ * is alerts on its first pass anyway (see `quietReason`). Each kind is counted apart.
+ */
+function thrownByStop(route: Route, reachM: number): Record<'nothrow' | 'block', Map<string, number>> {
+  const counts = { nothrow: new Map<string, number>(), block: new Map<string, number>() }
+  const occs = occurrences(route)
+  for (const o of occs) {
+    const type = o.stop.type
+    if ((type === 'nothrow' || type === 'block') && quietByThrow(route, occs, o, reachM) === null) counts[type].set(o.stop.id, (counts[type].get(o.stop.id) ?? 0) + 1)
   }
   return counts
 }
 
-/** What a change of side does to the no-throw houses, in words, and whether any of it is houses going quiet. */
-function sideChangeWords(before: Route, after: Route, reachM: number): { note: string; quiets: boolean } | null {
-  const noun = (n: number) => plural(n, 'no-throw house', 'no-throw houses')
-  const was = alertsByHouse(before, reachM)
-  const now = alertsByHouse(after, reachM)
-  // The houses that alerted somewhere and now never do, and the houses that now alert and never did.
+/** How the stops of one kind change: those on a side thrown that now never are, those that now are and never were, and those that lose or gain some passes on it. */
+function changed(was: Map<string, number>, now: Map<string, number>): { quieter: number; louder: number; fewer: number[]; more: number[] } {
   let quieter = 0
   let louder = 0
-  // The houses that keep some of their alerts but lose or gain others. One that loses all of them, or had none, is counted above.
+  // The stops that keep some of their passes but lose or gain others. One that loses all of them, or had none, is counted above.
   const fewer: number[] = []
   const more: number[] = []
   for (const [id, b] of was) {
@@ -148,13 +150,41 @@ function sideChangeWords(before: Route, after: Route, reachM: number): { note: s
     else if (a > b) more.push(a - b)
   }
   for (const id of now.keys()) if (!was.has(id)) louder++
+  return { quieter, louder, fewer, more }
+}
 
+/** What a change of side does to the no-throw houses and the apartment blocks, in words, and the reason to give for any of them going quiet. */
+function sideChangeWords(before: Route, after: Route, reachM: number): { note: string; reason: string } | null {
+  const was = thrownByStop(before, reachM)
+  const now = thrownByStop(after, reachM)
+  const passes = (counts: number[], one: string, some: string) => (counts.every((n) => n === 1) ? one : some)
   const notes: string[] = []
-  if (quieter) notes.push(`${noun(quieter)} will now stay quiet`)
-  if (louder) notes.push(`${noun(louder)} will now alert`)
-  if (fewer.length) notes.push(`${noun(fewer.length)} will now stay quiet on ${fewer.every((n) => n === 1) ? 'one pass' : 'some passes'}`)
-  if (more.length) notes.push(`${noun(more.length)} will now alert on ${more.every((n) => n === 1) ? 'one more pass' : 'some more passes'}`)
-  return notes.length ? { note: notes.join('; '), quiets: quieter > 0 || fewer.length > 0 } : null
+
+  const houses = changed(was.nothrow, now.nothrow)
+  const house = (n: number) => plural(n, 'no-throw house', 'no-throw houses')
+  if (houses.quieter) notes.push(`${house(houses.quieter)} will now stay quiet`)
+  if (houses.louder) notes.push(`${house(houses.louder)} will now alert`)
+  if (houses.fewer.length) notes.push(`${house(houses.fewer.length)} will now stay quiet on ${passes(houses.fewer, 'one pass', 'some passes')}`)
+  if (houses.more.length) notes.push(`${house(houses.more.length)} will now alert on ${passes(houses.more, 'one more pass', 'some more passes')}`)
+
+  // A block on no side thrown is not silent: it still alerts once (on its first pass, or in a round on the next place the route passes it
+  // that is not behind the car, see `keepAlertsAhead`), and that is what the driver is told. A block alerts only until it has been driven
+  // past once (see blockPasses.ts), so one whose side is thrown on more passes does not alert more: that is said as it is.
+  const blocks = changed(was.block, now.block)
+  const block = (n: number) => plural(n, 'apartment block', 'apartment blocks')
+  if (blocks.quieter) notes.push(`${block(blocks.quieter)} will now be on no side you throw, so ${blocks.quieter === 1 ? 'it' : 'each'} still alerts once`)
+  if (blocks.louder) notes.push(`${block(blocks.louder)} will now alert on a side you throw`)
+  if (blocks.fewer.length) notes.push(`${block(blocks.fewer.length)} will now stay quiet on ${passes(blocks.fewer, 'one pass', 'some passes')}`)
+  if (blocks.more.length) {
+    notes.push(`${block(blocks.more.length)} will now have ${blocks.more.length === 1 ? 'its' : 'their'} side thrown on ${passes(blocks.more, 'one more pass', 'some more passes')}`)
+  }
+
+  if (!notes.length) return null
+  const housesQuiet = houses.quieter > 0 || houses.fewer.length > 0
+  // Only a block that goes quiet on some passes takes the reason: one left on no side thrown still alerts once, and the reason would take that back.
+  const blocksQuiet = blocks.fewer.length > 0
+  const reason = housesQuiet && blocksQuiet ? BOTH_QUIET_REASON : housesQuiet ? QUIET_REASON : blocksQuiet ? BLOCK_QUIET_REASON : ''
+  return { note: notes.join('; '), reason }
 }
 
 /**
@@ -165,19 +195,29 @@ function sideChangeWords(before: Route, after: Route, reachM: number): { note: s
  * house on a street that is driven more than once can lose or gain an alert on one pass and still have the others, and
  * those are counted apart too, as houses that stay quiet or alert on a pass. Null when it makes no difference.
  *
+ * The apartment blocks are told of after the houses, in the same way, as a block alerts only where its side is thrown too. One that
+ * the change leaves on no side thrown is told so, with that it still alerts once (see `quietReason`). One whose side is thrown on more
+ * passes is told it is, not that it will alert on more, as it alerts only until it has been driven past once (see blockPasses.ts).
+ *
  * Which houses are quiet depends on how far from the route they can be (`reachM`, see `quietReachFor`): give it for the driver's alert
  * distance, so the note agrees with what the round does.
  */
 export const sideChangeNote = (before: Route, after: Route, reachM: number = QUIET_REACH_M): string | null => sideChangeWords(before, after, reachM)?.note ?? null
 
-/** Said after houses go quiet, for a driver who has not met the rule. */
+/**
+ * Said after houses go quiet, for a driver who has not met the rule; and after apartment blocks go quiet on some passes, or both. Not after a
+ * block left on no side thrown, which still alerts once: the note says so already, and the reason would take it back.
+ */
 const QUIET_REASON = 'A no-throw house only alerts on a side you throw.'
+const BLOCK_QUIET_REASON = 'An apartment block only alerts on a side you throw.'
+const BOTH_QUIET_REASON = 'No-throw houses and apartment blocks only alert on a side you throw.'
 
 /**
- * `sideChangeNote` as sentences for a notice: with its full stop, and when houses go quiet the reason (they are on the side that
- * is not thrown, or on transit). Empty when the change makes no difference to the houses. `reachM` is as for `sideChangeNote`.
+ * `sideChangeNote` as sentences for a notice: with its full stop, and when houses go quiet, or apartment blocks go quiet on some passes, the
+ * reason (they are on the side that is not thrown, or on transit). Empty when the change makes no difference to them. `reachM` is as for
+ * `sideChangeNote`.
  */
 export function sideChangeSentence(before: Route, after: Route, reachM: number = QUIET_REACH_M): string {
   const words = sideChangeWords(before, after, reachM)
-  return words ? `${words.note}.${words.quiets ? ` ${QUIET_REASON}` : ''}` : ''
+  return words ? `${words.note}.${words.reason ? ` ${words.reason}` : ''}` : ''
 }

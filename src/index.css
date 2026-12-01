@@ -146,6 +146,8 @@ p {
   display: flex;
   flex: none;
   padding-bottom: var(--safe-bottom);
+  /* A pinch that lands on it zooms nothing: not the page, which the viewport's user-scalable=no doesn't always stop on iOS. */
+  touch-action: pan-x pan-y;
   background: var(--material);
   border-top: 0.5px solid var(--sep);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
@@ -403,7 +405,8 @@ p {
 }
 
 /* ------------------------------------------------------------------ *
- * Bottom sheet (Setup)
+ * Bottom sheet (Setup, and choosing where to start). Three heights: just the grabber and the head (.peek), medium (52%, which setupView.ts
+ * knows as SHEET_HALF_FRAC) and tall (.expanded).
  * ------------------------------------------------------------------ */
 .sheet {
   position: absolute;
@@ -414,6 +417,8 @@ p {
   display: flex;
   flex-direction: column;
   max-height: 52%;
+  /* It scrolls, but a pinch that lands on it zooms nothing: not the page, which the viewport's user-scalable=no doesn't always stop on iOS. */
+  touch-action: pan-x pan-y;
   border-radius: 18px 18px 0 0;
   background: var(--material);
   box-shadow: 0 -6px 30px rgba(0, 0, 0, 0.18);
@@ -448,11 +453,17 @@ p {
   padding: 0 16px 10px;
 }
 
+/* A head that can be swiped to move the sheet, as the grabber can: the browser is not to take the swipe for a scroll. */
+.sheet-head.drag {
+  touch-action: none;
+}
+
+/* The tab bar under the screen already keeps clear of the bottom of the phone, so the sheet needs no room of its own for that. */
 .sheet-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 2px 16px calc(var(--safe-bottom) + 18px);
+  padding: 2px 16px 18px;
   overflow: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -461,6 +472,65 @@ p {
 /* Children keep their natural height; the sheet scrolls instead of squashing them. */
 .sheet-body > * {
   flex: none;
+}
+
+/* Down to its head: the body is hidden, not taken away, so what was typed in it stays. */
+.sheet.peek .sheet-body {
+  display: none;
+}
+
+/* The bar of the tool in use, at the top of Setup's sheet: what to do, in a line or two, with Undo (while drawing) and Done. */
+.tool-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+}
+
+.tool-bar-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.tool-bar .btn {
+  flex: none;
+  gap: 4px;
+}
+
+/*
+ * Zoom in and out on Setup's map, at the bottom right just above the sheet (--sheet-h, its height, measured), as on the round. They go no higher
+ * than leaves room under the buttons at the top right, so with the sheet nearly the whole screen it goes over them.
+ */
+.setup-zoom {
+  position: absolute;
+  z-index: 1000;
+  right: 12px;
+  bottom: calc(min(var(--sheet-h, 0px), 100% - var(--safe-top) - 232px) + 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  touch-action: pan-x pan-y;
+}
+
+/*
+ * A small phone on its side is too short for the zoom buttons between the buttons at the top right and the panel at its usual height, so there
+ * they go beside those buttons (12 px in, 44 px wide and a 10 px gap), still just above the panel, and only under it when it is taller than the
+ * map leaves room for under the top edge.
+ */
+@media (orientation: landscape) and (max-height: 600px) and (max-width: 699px) {
+  .setup-zoom {
+    right: 66px;
+    bottom: calc(min(var(--sheet-h, 0px), 100% - var(--safe-top) - 128px) + 12px);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -559,19 +629,6 @@ p {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
-}
-
-/* Three tools in one row, as when drawing: Undo, Follow roads and Done. */
-.btn-row.tools {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr) minmax(0, 1fr);
-  gap: 8px;
-}
-
-.btn-row.tools .btn {
-  gap: 6px;
-  padding: 0 6px;
-  font-size: 15px;
-  white-space: nowrap;
 }
 
 .search {
@@ -1389,9 +1446,10 @@ button.row:active:not(:disabled) {
   font-family: var(--font);
 }
 
-/* The OpenStreetMap credit sits below the side pill so nothing covers it. */
+/* The OpenStreetMap credit inside the map (Setup's; the other screens show it as MapCredit): in the top left corner, 10 px in, where nothing covers it. */
 .leaflet-top.leaflet-left {
-  top: calc(var(--safe-top) + 62px);
+  top: calc(var(--safe-top) + 4px);
+  left: 4px;
 }
 
 .leaflet-control-attribution {
@@ -1823,22 +1881,8 @@ button.row:active:not(:disabled) {
   align-self: stretch;
 }
 
-/* The route in use, and the way back to Preview the Drive when Setup was opened from it, on one line. */
-.head-line {
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.head-line .route-chip {
-  min-width: 0;
-}
-
-.head-line .btn {
-  flex: none;
+/* The way back to Preview the Drive, over the steps, when Setup was opened from it. */
+.head-stack > .btn {
   gap: 6px;
 }
 
@@ -2060,6 +2104,15 @@ textarea.field-input {
   max-height: 90%;
 }
 
+/*
+ * Setup's panel at full height stops short of the OpenStreetMap credit in the top left corner of its map (the credit ends 28 px under the top
+ * safe area), so the credit is never covered, even on a phone with a tall top safe area.
+ */
+.setup-screen .sheet.expanded,
+.setup-screen .sheet.compact.expanded {
+  max-height: min(90%, calc(100% - var(--safe-top) - 36px));
+}
+
 /* The box that opens on the map where a section is tapped, for changing its side right there. */
 .side-pop {
   position: absolute;
@@ -2221,6 +2274,20 @@ textarea.field-input {
     max-height: calc(100% - 32px);
   }
 
+  /* A tool's sheet is no shorter here, since the map has the room beside it. */
+  .sheet.compact {
+    max-height: 62%;
+  }
+
+  .sheet.compact.expanded {
+    max-height: calc(100% - 32px);
+  }
+
+  /* Down the left of the map, Setup's panel at full height stops short of the credit in the corner over it, as on a phone. */
+  .setup-screen .sheet.expanded,
+  .setup-screen .sheet.compact.expanded {
+    max-height: calc(100% - var(--safe-top) - 52px);
+  }
 }
 
 /* ------------------------------------------------------------------ *

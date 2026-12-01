@@ -261,7 +261,7 @@ const CONFIRM_MS = 5000
 /** How many of the places the driver was put at lately the window reaches back to: about CONFIRM_MS of fixes, a second apart. */
 const LATELY = 6
 /** A fix less accurate than this, in metres, can move the driver within the window, but never out of it, and never moves the furthest reached on. */
-const POOR_ACCURACY_M = 25
+export const POOR_ACCURACY_M = 25
 /**
  * A place outside the window that the driver can have got to without driving the route in between: on a way back that passes within this many
  * metres of where they were (they turned round), or just past where the route comes back to them (they drove by a court, or a loop, that the route

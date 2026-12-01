@@ -122,6 +122,30 @@
   }
 }
 
+/*
+ * A block with the usual two papers, as nearly every block has: a banner no taller than the other alerts, laid out in a row as they are,
+ * with no panel, and the count in a small badge beside the name (white with the teal on it, as a bundle drop's badge has its blue). It is
+ * the side the driver needs, and two is what they expect. A block that carries a bundle's Dropped button keeps the column it needs for it.
+ */
+.stop-alert.teal.small:not(.with-block) {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+/* Only the block's own badge, in the line of its details: a bundle's strip carried in its banner keeps its own. */
+.stop-alert.teal .stop-alert-sub .stop-alert-qty {
+  color: var(--teal);
+}
+
+@media (max-width: 360px) {
+  .stop-alert.teal.small:not(.with-block) {
+    gap: 8px;
+    padding: 0 10px;
+  }
+}
+
 /* A phone on its side has little height: the banner is a little tighter. */
 @media (orientation: landscape) and (max-height: 600px) {
   .stop-alert.teal {
@@ -242,9 +266,50 @@
   font-weight: 800;
 }
 
+/*
+ * A block with the usual two papers has a slimmer strip: the side and the title a size down, and the count in a small badge in place of the
+ * big figure, as its own banner has it. Two is what the driver expects, so it need not take the room a block with more papers does.
+ */
+.block-strip.small {
+  min-height: 36px;
+  padding: 3px 6px;
+}
+
+.block-strip.small .block-strip-side {
+  height: 30px;
+  font-size: 11px;
+}
+
+.block-strip.small .block-strip-glyph {
+  width: 30px;
+  height: 30px;
+}
+
+.block-strip.small .block-strip-title {
+  font-size: 15px;
+}
+
+.block-strip-badge {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--teal);
+  background: #fff;
+  font-size: 14px;
+  font-weight: 800;
+}
+
 @media (max-width: 360px) {
   .stop-alert.with-block {
     padding: 8px 10px 10px;
+  }
+
+  .block-strip.small .block-strip-title {
+    font-size: 14px;
+  }
+
+  .block-strip-badge {
+    font-size: 13px;
   }
 
   .stop-alert.ask.with-block {
@@ -295,11 +360,12 @@
  * are not under the banner. A bundle drop's banner with the strip as well is the strip's height and its gap more than the room kept under a
  * Dropped button, so they keep that much more. (Another stop's banner with a bundle's strip as well keeps more again: see `.bundle-strip` in
  * bundles.css and roundMenu.css.) That is anywhere but a phone on its side, where the alert is at the
- * left and they are at the right.
+ * left and they are at the right. A block's own banner with the usual two papers (`.small`) is no taller than the other alerts, and
+ * keeps no more room than they do; a slim strip of one in another stop's banner still makes that banner taller, so it keeps the room.
  */
 @media not all and (orientation: landscape) and (max-height: 600px) {
-  .screen:has(.stop-alert.teal) .bundles-sheet,
-  .screen:has(.stop-alert.teal) .round-menu,
+  .screen:has(.stop-alert.teal:not(.small)) .bundles-sheet,
+  .screen:has(.stop-alert.teal:not(.small)) .round-menu,
   .screen:has(.block-strip) .bundles-sheet,
   .screen:has(.block-strip) .round-menu {
     max-height: calc(100% - 330px);
@@ -313,7 +379,7 @@
 
 /* On a short portrait screen that leaves little room for the list, so the three figures give way to it. */
 @media (orientation: portrait) and (max-height: 720px) {
-  .screen:has(.stop-alert.teal) .bundles-summary,
+  .screen:has(.stop-alert.teal:not(.small)) .bundles-summary,
   .screen:has(.block-strip) .bundles-summary {
     display: none;
   }

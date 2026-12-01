@@ -4,7 +4,8 @@ import { AlertPhoto } from './AlertPhoto'
 import { barBundle, caughtUp, dropAllowed, freshStart, leftBehindNotice, missedAmong, missedNotice, nextRoundRows, restartedRound, restartEffect, restoreBundle, savedRound, stillNextNotice } from './bundleFlow'
 import { bundleList, bundleNameOf, bundleRows, bundlesBehind, bundlesLeft, earlierPasses, firstLink, gatedOccurrences, markDropped, NEXT_BEHIND_SPEECH, nextBundleId, nextBundleSpeech, nextHoldsUp, nextInOrder, nextLeftBehind, nextStillAhead, notNextAlerts, otherPasses, passStates, stillNextSpeech, wentByUnseen, type PassStates } from './bundles'
 import { BundlesSheet } from './BundlesSheet'
-import { aheadOf, alertable, alertRadius, ALERT_DISTANCES, courtLegsOf, houseRow, isAlertDistance, isGoneBy, keepAlertsAhead, legsOnResume, pickCurrent, quietReachFor, resumedLegs, roundCounts, zoneExit, type AlertDistance } from './alerts'
+import { blockOthers, blocksUpBehind, keptBefore, passedBlocks, roundDone } from './blockPasses'
+import { aheadOf, alertable, alertRadius, ALERT_DISTANCES, courtLegsOf, houseRow, isAlertDistance, isGoneBy, keepAlertsAhead, keepUnthrownAhead, legsOnResume, pickCurrent, quietReachFor, resumedLegs, roundCounts, zoneExit, type AlertDistance } from './alerts'
 import { bannerBlock, bannerBundle, bannerWaiting, shownSide } from './bannerBlock'
 import { SIDE_LABEL, SIDE_PILL, SIDE_SHORT } from './colors'
 import { useDialogs } from './confirm'
@@ -18,17 +19,23 @@ import { Icon } from './Icon'
 import { LoadCard } from './LoadCard'
 import { MapCredit } from './MapCredit'
 import {
+  carryOnWords,
   guideToLeft,
   OFF_MAX_ACCURACY_M,
   ON_ROUTE_M,
   offRouteSpeech,
+  onPassLeft,
+  REJOIN_NEAR_M,
   restartWatch,
+  RETURN_GIVE_UP_M,
   startOffRoute,
   startOffWatch,
   stepWatched,
   takeMeBack,
+  thrownBetween,
   unasked,
   watchFix,
+  type LeftAt,
   type OffEvent,
   type OffState,
   type OffWatch,
@@ -36,6 +43,7 @@ import {
 } from './offRoute'
 import { OffRouteBanner } from './OffRouteBanner'
 import { holdHeading } from './mapHeading'
+import { headingAgrees, keptPlace, mapDrivenM, nextAnchor } from './mapNext'
 import { MapView, type ViewCmd } from './MapView'
 import { resolveSections } from './namedSections'
 import { SectionBanner } from './SectionBanner'
@@ -106,6 +114,7 @@ const STEP_MOVED_M = 5
 const DRIVEN_SLACK_M = 100
 
 const NONE_AWAY: ReadonlySet<string> = new Set()
+const NONE_PASSED: ReadonlySet<string> = new Set()
 
 interface Props {
   route: Route
@@ -162,6 +171,24 @@ export function Round({
   // Alerts wait their turn so a bundle prompt can never hide a no-throw warning.
   const [queue, setQueue] = useState<Occurrence[]>([])
   const seen = useRef(new Set<string>())
+  /**
+   * The passes of apartment blocks driven past with their alerts up while back on the route somewhere else and waiting for the driver, or being
+   * taken back from there, or before the round asks (see `reallyPassed` below), and those whose alerts were still up behind the car when it left the
+   * route again meanwhile (see `weighOff`): not done then, as nothing the driver passes is until they say, but the other passes of the block stay
+   * quiet meanwhile (see `blockUp` below), *Carry on from here* or a skip counts those before the spot as passed, so those passes stay quiet after it
+   * too (see `restartAt`), and the banner does not count them as stops it skips (see `carryOnEffect`). Forgotten once the round is on the route again
+   * (back where it was left, a jump along it let go, a restart, the end of the round), but for one the car is past by more than its alert distance
+   * as a jump along it is let go, which is passed then (see `weighOff`). The ref is the same set, for the fixes, which read it on the fix that
+   * changes it.
+   */
+  const [waitPassed, setWaitPassed] = useState<ReadonlySet<string>>(NONE_PASSED)
+  const waitPassedRef = useRef<ReadonlySet<string>>(NONE_PASSED)
+  /**
+   * The passes of apartment blocks whose alerts were up when the car left the route, and went then, not gone by (see `weighOff`): they came up, so a
+   * restart past one does not take it for written off unseen (see `keepUnthrownAhead`). Forgotten at a restart. The ref is the same set, for the fixes.
+   */
+  const [leftUp, setLeftUp] = useState<ReadonlySet<string>>(NONE_PASSED)
+  const leftUpRef = useRef<ReadonlySet<string>>(NONE_PASSED)
   /** The alerts held over a turn round the tracker is not sure of yet, and the stops put by meanwhile (see turnHold.ts). */
   const turnHold = useRef<TurnHold | null>(null)
   /** The keys of the alerts held, for the banner, which does not show one the driver has gone by as passed (see `shownQueue`). */
@@ -182,6 +209,8 @@ export function Round({
   /** Whether the driver is following the route, has left it, or has come back onto it somewhere else (see offRoute.ts). */
   const [off, setOff] = useState<OffState>(startOffRoute)
   const offRef = useRef<OffState>(startOffRoute)
+  /** The place the route was left that the map keeps its bold line at, from fix to fix (see `keptPlace` in mapNext.ts): null while you follow the route. */
+  const [mapHold, setMapHold] = useState<LeftAt | null>(null)
   /** Whether the route has been reached yet: until then the driver is on the way to it, not off it. */
   const reachedRef = useRef(false)
   /** What is kept beside the off-route machine from fix to fix (see `OffWatch` in offRoute.ts): when the last fix to go by came, whether the phone has been unseen since the place last followed, and whether it has got to where the round starts. */
@@ -195,6 +224,12 @@ export function Round({
   const visitRef = useRef<StopVisit>(noVisit)
   /** While being taken back to where the route was left: how far the furthest reached may go, until the driver is back at or before it. */
   const capRef = useRef<number | null>(null)
+  /**
+   * From being taken back until the round is on the route again (off it on the way, or asked again meanwhile): the nearest the car has been to where the
+   * route was left, in a straight line, and how far along the route it got at the end of the route, if it has been there (see the fix effect). Null at
+   * any other time.
+   */
+  const backRef = useRef<{ nearest: number; end: number | null } | null>(null)
   /** Whether the driver has asked to be taken back to where the route was left: leaving the route on the way there is not news. */
   const guidedRef = useRef(false)
   /** What the fix effect needs to know and re-reads on its own schedule. */
@@ -203,9 +238,8 @@ export function Round({
   const overButBundlesRef = useRef(false)
   const routeEndRef = useRef(0)
   const occsRef = useRef<Occurrence[]>([])
+  const allOccsRef = useRef<Occurrence[]>([])
   const radiusRef = useRef<Record<StopType, number>>({ bundle: 40, nothrow: 40, request: 40, block: 40 })
-  /** The latest `restartAt`, for the fix effect, which runs on its own schedule. */
-  const restartAtRef = useRef<(metres: number, skip: boolean, keepBundles?: boolean) => void>(() => {})
   /** The picker of where to start, or to skip to: on the start screen, or over the road. */
   const [picker, setPicker] = useState<'start' | 'jump' | null>(null)
   // The position is watched from the start screen's map too, so it can show where you are.
@@ -234,11 +268,12 @@ export function Round({
   const [screenEl, setScreenEl] = useState<HTMLDivElement | null>(null)
   const [barEl, setBarEl] = useState<HTMLDivElement | null>(null)
   const [coverPx, setCoverPx] = useState(BAR_COVER_PX)
-  const handled = useMemo(() => new Set(round.handledStopIds), [round])
   /** How close to a stop its alert shows, as the driver chose it. */
   const [alertDistance, setAlertDistance] = useState(loadAlertDistance)
   // Each time the route passes a stop is a separate warning, so a street driven twice warns on both passes.
   const allOccs = useMemo(() => occurrences(route), [route])
+  // The stops done, with every pass of an apartment block already driven past: it alerts only until it has been passed once (see blockPasses.ts).
+  const handled = useMemo(() => roundDone(round, allOccs), [round, allOccs])
   // How far from the route a no-throw house can be kept quiet: out to where it is met by where the driver is, which goes with the alert distance.
   const reachM = useMemo(() => quietReachFor(alertDistance), [alertDistance])
   /** Where the driver has got to along the route, judged against where they were a moment ago. Null until the round has begun. */
@@ -251,10 +286,10 @@ export function Round({
    * The passes the round alerts for: `fresh`, with any alert a change part way through the round moved onto a leg of a court the driver has gone by kept on the leg still ahead (see `keepAlertsAhead`). Worked out in the render the route changes in, so no effect ever sees the alert on the leg gone by.
    * Before the round is under way (the start screen, and Continue Round) they are as the change left them, from what is kept with the round (see `resumedLegs`), so nothing is worked out again from where the driver is, until the first fix on the route after Continue Round (see `legsOnResume`).
    */
-  const [legs, setLegs] = useState(() => ({ fresh, occs: resumedLegs(route, allOccs, fresh, round.courtLegs, radius) }))
+  const [legs, setLegs] = useState(() => ({ fresh, occs: resumedLegs(route, allOccs, fresh, round.courtLegs, radius, round.startM) }))
   let occs = legs.occs
   if (legs.fresh !== fresh) {
-    occs = progress ? keepAlertsAhead(route, allOccs, legs.occs, fresh, progress.along, radius).occs : resumedLegs(route, allOccs, fresh, round.courtLegs, radius)
+    occs = progress ? keepAlertsAhead(route, allOccs, legs.occs, fresh, progress.along, radius).occs : resumedLegs(route, allOccs, fresh, round.courtLegs, radius, round.startM)
     setLegs({ fresh, occs })
   }
   const track = useMemo(() => makeTrack(route.points), [route.points])
@@ -300,6 +335,8 @@ export function Round({
   const barBusyRef = useRef(false)
   /** The alerts that came up but are not said yet, by occurrence: a no-throw house is named only once the side thrown where the driver is includes its side (see `planVoice`). */
   const heldRef = useRef(new Set<string>())
+  /** The words last asked for to say each alert out loud, by occurrence, so words that a tap on Carry on from here cuts off can be said again (see `restartAt`). */
+  const alertWords = useRef(new Map<string, string>())
   /** The side last said out loud, so each change of the side thrown is said once (see `createSideCue`). */
   const sideCueRef = useRef(createSideCue())
   /** How fast the phone said it was going at the fix the driver's place is from, for how far ahead the side is said. */
@@ -386,6 +423,7 @@ export function Round({
     overButBundlesRef.current = overButBundles
     routeEndRef.current = track.cum[track.cum.length - 1] ?? 0
     occsRef.current = occs
+    allOccsRef.current = allOccs
     radiusRef.current = radius
   })
   /** Keeps the round, and remembers it as the latest. */
@@ -398,25 +436,30 @@ export function Round({
    * Keeps the stops done and how far the round has got, and where it was started from, with the bundles dropped and missed it had, and
    * what a change of side made of the passes at the head of a court (see `courtLegsOf`).
    * `missedKeys` are bundles driven past with no tap, which must be among the stops done. A bundle marked done any other way (the earlier
-   * passes of one of those) is left skipped: neither dropped nor missed.
+   * passes of one of those) is left skipped: neither dropped nor missed. `passedKeys` are passes of apartment blocks just driven past with
+   * their alerts up (see `passedBlocks`), which must be among the stops done too, with the other passes they settle.
    */
   const saveRound = useCallback(
-    (handledStopIds: string[], furthest?: number, missedKeys: readonly string[] = []) => {
-      commitRound(withCourtLegs(savedRound(roundRef.current, handledStopIds, furthest, startMRef.current, missedKeys), roundRef.current.courtLegs))
+    (handledStopIds: string[], furthest?: number, missedKeys: readonly string[] = [], passedKeys: readonly string[] = []) => {
+      commitRound(withCourtLegs(savedRound(roundRef.current, handledStopIds, furthest, startMRef.current, missedKeys, passedKeys), roundRef.current.courtLegs))
     },
     [commitRound],
   )
 
-  /** Tells the driver of leaving the route, being back on it, or having come back onto it somewhere else: a tone, and the voice if it is on. */
-  const announceOff = useCallback((event: OffEvent, fix: RouteFix, state: OffState) => {
+  /**
+   * Tells the driver of leaving the route, being back on it, or having come back onto it somewhere else: a tone, and the voice if it is on. Going off,
+   * and each reminder, says where the place the route was left is (`guide`), when that is known: "Off route. Where you left it is 150 metres behind you."
+   */
+  const announceOff = useCallback((event: OffEvent, fix: RouteFix, state: OffState, guide: ReturnType<typeof guideToLeft> | null) => {
     if (!event) return
-    // Asked to be taken back, the guide is up already: leaving the route on the way there is not said.
-    if (guidedRef.current && (event === 'went-off' || event === 'remind')) return
-    // Back, and carried on, are only said: a tone would be one more thing to take in.
+    // Asked to be taken back, the guide is up already: leaving the route on the way there is not said, nor is being off it. (Being taken back along
+    // the route, a driver who gets no nearer to the place left is reminded where it is.)
+    if (guidedRef.current && state.phase === 'off' && (event === 'went-off' || event === 'remind')) return
+    // Back is only said: a tone would be one more thing to take in.
     const beep = event === 'went-off' || event === 'remind' || event === 'rejoined-elsewhere' ? sound.offRoute() : 0
     if (!voiceRef.current) return
     const delta = state.left ? fix.along - state.left.along : 0
-    say(offRouteSpeech(event, delta), { urgent: event !== 'back', afterMs: beep * 1000 })
+    say(offRouteSpeech(event, delta, { guide, onRoute: state.phase !== 'off' }), { urgent: event !== 'back', afterMs: beep * 1000 })
   }, [])
 
   /** The furthest reached goes back to `metres`, on the map and in what is kept with the round: it had gone on with a rejoin that is being undone. */
@@ -452,10 +495,11 @@ export function Round({
    * Weighs a fix that was taken in for leaving the route (see offRoute.ts) and tells the driver what it finds. The route is first
    * reached when the phone is on it near where the round starts, or has stayed on it for a good stretch: crossing it on the way
    * to the start is neither. A trip to a stop that is away from the route is the app's own errand, and is not leaving it, nor is the drive back
-   * from it once it is done, until the phone is on the route again or out of reach of the stop (see stopVisit.ts).
+   * from it once it is done, until the phone is on the route again or out of reach of the stop (see stopVisit.ts). `course` is the way the phone is
+   * heading, if it can say.
    */
   const weighOff = useCallback(
-    (now: Progress, speed: number | null, forward: boolean) => {
+    (now: Progress, speed: number | null, forward: boolean, course: number | null) => {
       if (!reachedRef.current) {
         const on = !now.lost && now.gap <= ON_ROUTE_M && now.accuracy <= OFF_MAX_ACCURACY_M
         if (!on) {
@@ -472,35 +516,97 @@ export function Round({
         watchRef.current = unasked(watchRef.current)
         return
       }
+      const before = offRef.current
+      const left = before.left
+      // What the machine can't tell from the fix alone, from the route itself (see `RouteFix`). Off, being taken back, back somewhere else, or holding
+      // back a jump, with the tracker somewhere other than the place left: whether the ground puts the phone back on the pass it left, heading its way,
+      // where the tracker has it on a pass that runs another way, or on the same street driven again (its own place is the one it doubts, if any).
+      const elsewhere = !!left && (now.lost || now.doubt !== null || Math.abs(now.along - left.along) > REJOIN_NEAR_M)
+      const trackerAlong = now.doubt?.along ?? (now.lost ? null : now.along)
+      const passLeft =
+        left && elsewhere && (before.phase !== 'on' || before.near > 0) ? onPassLeft(track, left, { at: now.at, accuracy: now.accuracy, speed, heading: course, gap: now.gap }, trackerAlong) : null
       // While the tracker is weighing up a jump to somewhere else on the route its place is the old one and its gap the new one's: not a fix on the route (`doubt`).
       // How far the phone is from the route is from the nearest part of it, not from the place the tracker holds (see `offRouteGap`).
-      const reading: RouteFix = { time: now.time, at: now.at, accuracy: now.accuracy, speed, gap: offRouteGap(now), along: now.along, furthest: now.furthest, lost: now.lost, doubt: now.doubt !== null }
-      const before = offRef.current
-      // The machine is told what the watch knows: whether the phone has been unseen, and whether it is still on its way to where the round
-      // starts. The watch is kept before a carry-on below restarts the round, so that the restart's own reset of it is the one that stands.
+      const reading: RouteFix = { time: now.time, at: now.at, accuracy: now.accuracy, speed, gap: offRouteGap(now), along: now.along, furthest: now.furthest, lost: now.lost, doubt: now.doubt !== null, passLeft }
+      // The machine is told what the watch knows: whether the phone has been unseen, whether it is still on its way to where the round starts, and
+      // whether the phone was dark or gave poor fixes not long ago (a rejoining told now is shaky, which the banner says).
       const step = stepWatched(watchRef.current, before, reading, reachAlong.current)
       watchRef.current = step.watch
       let state = step.state
       let event = step.event
-      // Driving back towards where the route was left, without asking to be taken back, is being taken back: it does not carry on from here.
-      if (event === 'carried-on' && before.phase === 'rejoined' && before.left && before.rejoin && Math.abs(now.along - before.left.along) <= Math.abs(before.rejoin.along - before.left.along) - CLOSING_M) {
+      // Back on the pass the route was left on, by the ground, where the tracker had the phone elsewhere (another pass of the same street): the round is
+      // put back on that pass, where the phone is along it. Not by a restart: nothing is counted done by it, what is being said goes on, and the side is
+      // said only if it is not the one said last. The furthest reached goes back to the place left, or here if that is further on.
+      const passBack = left && passLeft !== null && state.phase === 'on' && state.left?.along === passLeft ? passLeft : null
+      if (left && passBack !== null) {
+        const settle = Math.max(left.furthest, passBack)
+        const put = rebaseProgress(track, { ...now, along: passBack, furthest: settle, lost: false, doubt: null, turned: null, recent: [], lately: undefined, folding: undefined, foldAt: undefined, backward: 0 })
+        progressRef.current = put
+        setProgress(put)
+        if (now.furthest > settle) lowerFurthest(settle)
+        // Holding back a jump, the stops passed meanwhile on the pass left are caught up as at a 'back' (below).
+        if (event !== 'back') restartRef.current = left.along
+      }
+      // Driving back towards where the route was left, without asking to be taken back, is being taken back: it does not wait to be told. On a fix
+      // on the route, whose place along it is where the car is, whenever it comes while back on the route somewhere else.
+      const onIt = !now.lost && now.doubt === null && reading.gap <= ON_ROUTE_M
+      if (
+        before.phase === 'rejoined' &&
+        before.left &&
+        before.rejoin &&
+        state.phase === 'rejoined' &&
+        onIt &&
+        Math.abs(now.along - before.left.along) <= Math.abs(before.rejoin.along - before.left.along) - CLOSING_M
+      ) {
         state = takeMeBack(before)
         event = null
         capRef.current = before.left.furthest
         lowerFurthest(before.left.furthest)
       }
+      // Asked again, after being taken back and going on along the route instead (see `stepReturning`), or asked with the furthest reached held for
+      // any other reason: it is let go with the new place, as on first coming back onto the route somewhere else, so that it gets to the end of the
+      // route with the driver and the wait ends there. Not when asked again after leaving the route on the way back and coming back onto it somewhere
+      // else, which may be no more than a drift of the GPS or a detour on the way, as into the start of a round that ends where it starts: the
+      // furthest reached stays, and the wait ends at the end of the route only as it does while being taken back (`backRef`, see the fix effect).
+      if (state.phase === 'rejoined' && before.phase !== 'rejoined' && (before.phase === 'returning' || backRef.current === null)) capRef.current = null
       // Being guided back lasts until the driver is on the route again.
       guidedRef.current = state.phase === 'returning' || (state.phase === 'off' && guidedRef.current)
       offRef.current = state
       setOff(state)
+      // On the route again, the blocks driven past while back on it somewhere else are forgotten: from where it was left, they are still to come. So
+      // they are once a jump along it held back is let go, with a fix on the route taken as following it (one off it, or not near it, leaves the
+      // count of fixes towards asking to start again, and the blocks with it), as the driver may have gone back for them. But not one the car is past
+      // on the part it was following as the jump is let go, by more than its alert distance, as on the route its alert would have gone by then: it was
+      // driven past meanwhile, as on a drift of the GPS onto a later street beside it, so it is passed, and its other passes stay quiet. (Not at the
+      // jump itself: a real turn onto the later street just before the block, asked about or driven back from, has not passed it, and it alerts again
+      // as the car gets to it, as it does when the jump is let go with the car still in its zone.)
+      if (state.phase === 'on' && state.near === 0 && (before.phase !== 'on' || state.left !== before.left)) {
+        const here = passBack ?? now.along
+        const passed = before.phase === 'on' ? allOccsRef.current.filter((o) => waitPassedRef.current.has(o.key) && o.at + radius.block < here && !handledRef.current.has(o.key)).map((o) => o.key) : []
+        if (passed.length) saveRound([...handledRef.current, ...passed, ...blockOthers(allOccsRef.current, passed)], savedFurthest.current, [], passed)
+        waitPassedRef.current = NONE_PASSED
+        setWaitPassed(NONE_PASSED)
+      }
       if (event === 'went-off') {
         // An alert that was showing is for a place the driver is no longer at: it goes, and may come up again when they are back. Not one for a stop
-        // already behind the place the route was left at: that is gone by, and no longer alerts when they are back.
+        // already behind the place the route was left at: that is gone by, and no longer alerts when they are back. Leaving the route again while the
+        // round waits for the driver back on it somewhere else, or takes them back from there, an apartment block whose alert is still waiting to go,
+        // that the car is already past there, is kept as one driven past then (see `waitPassed`): *Carry on from here* further on counts it as passed.
+        // Any apartment block whose alert goes so is kept as one that came up (see `leftUp`).
         const gone: Occurrence[] = []
+        const waiting = before.phase === 'rejoined' || before.phase === 'returning'
         for (const o of queueRef.current) {
           if (state.left && !byPosition(o, radius) && o.at < state.left.along - slackFor(radius)) {
             gone.push(o)
             continue
+          }
+          if (waiting && o.stop.type === 'block' && seen.current.has(o.key) && !byPosition(o, radius) && o.at < now.along - slackFor(radius) && !waitPassedRef.current.has(o.key)) {
+            waitPassedRef.current = new Set([...waitPassedRef.current, o.key])
+            setWaitPassed(waitPassedRef.current)
+          }
+          if (o.stop.type === 'block' && seen.current.has(o.key) && !leftUpRef.current.has(o.key)) {
+            leftUpRef.current = new Set([...leftUpRef.current, o.key])
+            setLeftUp(leftUpRef.current)
           }
           seen.current.delete(o.key)
           announced.current.delete(o.key)
@@ -508,10 +614,17 @@ export function Round({
         }
         setQueue([])
         // A bundle among them was up with its Dropped button and went by with no tap, so it is missed, as on the road, and the list can still mark it
-        // dropped. Earlier passes of it go with it (see `earlierPasses`), as they do when a pass goes by on the road.
+        // dropped. Earlier passes of it go with it (see `earlierPasses`), as they do when a pass goes by on the road. An apartment block among them was
+        // driven past with its alert up, so it takes its other passes with it, as on the road (see blockPasses.ts): it is still in `seen` here.
         if (gone.length) {
           const keys = gone.map((o) => o.key)
-          saveRound([...handledRef.current, ...keys, ...earlierPasses(occsRef.current, keys, handledRef.current)], savedFurthest.current, missedAmong(gone))
+          const passed = passedBlocks(gone, seen.current)
+          saveRound(
+            [...handledRef.current, ...keys, ...earlierPasses(occsRef.current, keys, handledRef.current), ...blockOthers(allOccsRef.current, passed)],
+            savedFurthest.current,
+            missedAmong(gone),
+            passed,
+          )
           const bundles = gone.filter((o) => o.stop.type === 'bundle')
           if (bundles.length) setToast({ message: missedNotice(bundles.map((o) => bundleNameOf(o.stop))) })
         }
@@ -519,11 +632,12 @@ export function Round({
       if (event === 'back' && before.left) {
         // The turn that was missed is met again, so it is said again, wherever in view of the place the route was left it is: on a stretch of transit that is as far as the first cue, a kilometre.
         for (const key of [...saidTurn.current.keys()]) if (key >= before.left.along - TURN_KM_M) saidTurn.current.delete(key)
-        if (forward) {
+        // (Back on the pass left by the ground, the phone is heading its way, whatever the pass the tracker had it on.)
+        if (forward || passBack !== null) {
           // Stops in the stretch skipped over, if it was further on, are gone by, but for the bundles (see `caughtUp`); and the furthest reached, if it had gone on with a rejoin, is where the driver is.
           restartRef.current = before.left.along
           capRef.current = null
-          const settle = Math.max(before.left.furthest, now.along)
+          const settle = Math.max(before.left.furthest, passBack ?? now.along)
           if (now.furthest > settle) lowerFurthest(settle)
         } else {
           // Coming back down the route, the stretch skipped over is still to be driven.
@@ -532,15 +646,11 @@ export function Round({
           lowerFurthest(before.left.furthest)
         }
       }
-      if (event === 'carried-on') {
-        // Left alone for a minute on the new part, the round carries on from there, as if it had been skipped to, but for the bundles (see `restartedRound`),
-        // and says so afterwards: the skip stops what is being said.
-        restartAtRef.current(now.along, true, true)
-        setToast({ message: 'Carrying on from here.' })
-      }
-      announceOff(event, reading, state)
+      // Going off, and a reminder, say where the place left is, by the route there, as the banner does.
+      const guide = (event === 'went-off' || event === 'remind') && state.left ? guideToLeft(now.at, { ...state.left, at: snapAtDistance(track.points, state.left.along)?.point ?? state.left.at }, course) : null
+      announceOff(event, reading, state, guide)
     },
-    [announceOff, lowerFurthest, saveRound, seeVisit],
+    [announceOff, lowerFurthest, saveRound, seeVisit, track],
   )
 
   // Each fix moves the driver along the route. Which way the phone is heading tells a return pass from the first, which lie on the
@@ -566,8 +676,35 @@ export function Round({
     forwardRef.current = forward
     // Being taken back to where the route was left, the furthest reached stays where it was then, until the driver is back there: it
     // would jump on with the place they came back onto the route at, and the turns on the way back would be hidden. Back on the route
-    // and going on along it, it is let go.
-    if (capRef.current !== null) {
+    // and going on along it, it is let go. So it is at the end of the route, on a fix the tracker is sure of: a driver taken back who drives on
+    // to the end instead, with too little route left to be asked again (see `RETURN_GIVE_UP_M`), has got there, and the furthest reached goes
+    // there with them, so the wait ends there (below), as it does for one who never asked. Only where the end of the route is RETURN_GIVE_UP_M or
+    // more from the place left, in a straight line, and they are no nearer it than at the nearest they have been to it along the route (`rejoin`,
+    // see `stepReturning`): the way back to a place left near the end can run along the end of the route, past the place left to a depot to turn
+    // round, or on a round that ends where it starts, round into the start and on, and that is not the end of the round. Nearer than that, a driver
+    // who goes on through the end and away has gone home once they are off the route past its end, RETURN_GIVE_UP_M further from the place left
+    // than they have been since being taken back (`backRef`): the furthest reached goes to where they got at the end, and the wait ends then, though
+    // the furthest reached was let go on the way home, where it passes a part of the route before the place left. So too once asked again after
+    // leaving the route on the way and coming back onto it somewhere else, which keeps the furthest reached where it was (see `weighOff`).
+    const o = offRef.current
+    const away = o.left && (o.phase === 'returning' || (o.phase !== 'on' && backRef.current !== null)) ? haversine(now.at, o.left.at) : null
+    const atEnd = !now.lost && now.doubt === null && now.along >= routeEndRef.current - END_QUIET_M
+    const was = away === null ? null : backRef.current
+    const back = away === null ? null : { nearest: Math.min(was?.nearest ?? away, away), end: atEnd ? Math.max(was?.end ?? 0, now.along) : (was?.end ?? null) }
+    backRef.current = back
+    const goneOn =
+      capRef.current !== null &&
+      (o.phase === 'returning' || o.phase === 'rejoined') &&
+      atEnd &&
+      away !== null &&
+      away >= Math.max(RETURN_GIVE_UP_M, o.left && o.rejoin ? haversine(o.rejoin.at, o.left.at) : 0)
+    const goneHome = o.phase === 'off' && back !== null && back.end !== null && away !== null && away >= back.nearest + RETURN_GIVE_UP_M
+    if (goneOn || goneHome) {
+      capRef.current = null
+      backRef.current = null
+      const reached = goneOn ? now.along : (back?.end ?? now.along)
+      if (now.furthest < reached) now = { ...now, furthest: reached }
+    } else if (capRef.current !== null) {
       if (now.furthest > capRef.current) now = { ...now, furthest: capRef.current }
       if (now.along <= capRef.current || (offRef.current.phase === 'on' && forward)) capRef.current = null
     }
@@ -588,12 +725,18 @@ export function Round({
     if (now.time !== before?.time && moving && startedRef.current) {
       lastStepAt.current = now.at
       if (finishedRef.current || now.furthest >= routeEndRef.current - END_QUIET_M) {
-        if (offRef.current.phase !== 'on') {
+        // Whatever the machine was keeping is let go, once: off the route, back on it somewhere else, being taken back, and a jump along it held
+        // back too (on the route, with fixes counted towards asking about it), with the place left the map keeps (see `keptPlace`). Kept, the map
+        // would show the line back to the place left and the bold line there for good, and the turn card would stay hidden.
+        if (offRef.current !== startOffRoute) {
           offRef.current = startOffRoute
           setOff(startOffRoute)
+          setMapHold(null)
+          waitPassedRef.current = NONE_PASSED
+          setWaitPassed(NONE_PASSED)
         }
       } else {
-        weighOff(now, fix.speed ?? null, forward)
+        weighOff(now, fix.speed ?? null, forward, course)
       }
     } else if (now.time !== before?.time && startedRef.current && reachedRef.current && !finishedRef.current && now.furthest < routeEndRef.current - END_QUIET_M) {
       // Standing still is not weighed for leaving the route, but a visit to a stop away from it still sees where the phone is (see `stepVisit`).
@@ -632,7 +775,8 @@ export function Round({
   // What is waiting to be shown is looked up again in the edited route, and a stop that no longer alerts goes. One that has just started
   // to alert, behind the driver, is one they have already gone by, so it counts as done and doesn't hold up the count; so is one whose
   // alert moved behind the driver with no leg ahead that it alerts on; one still to be passed on the other leg of a court, where it is
-  // quiet, is left out instead, so taking the change back brings it back (see `keepAlertsAhead`).
+  // quiet, is left out instead, so taking the change back brings it back; and an apartment block the change left on no side thrown, whose
+  // first pass is behind, is told of where the route passes it next, so it still alerts once (see `keepAlertsAhead`).
   const alertsBefore = useRef(occs)
   useEffect(() => {
     const before = alertsBefore.current
@@ -736,16 +880,31 @@ export function Round({
     // While off the route, or on a part of it that is not where it was left, the place along the route is not where the driver is, so
     // going 'past' a stop along it says nothing: it may alert again. A stop away from the route is met by where the driver is, whatever the route says.
     // A bundle back on the route somewhere else is the exception: the phone is on the route and reading near, so its alert going by is a real pass, and
-    // left forgotten it would stay next behind the car, and every bundle after it silent.
-    const phase = offRef.current.phase
+    // left forgotten it would stay next behind the car, and every bundle after it silent. An apartment block is not passed either while a jump along
+    // the route is held back (on it, with fixes counted towards asking about it, see `stepOn`): the car is on another part of the route, or turned
+    // off just before the block, and the round may ask about it, so the block waits as one driven past while it asks does (below). One the car is
+    // past by more than its alert distance on the part it was following when the jump is let go, as after a drift of the GPS onto a later street
+    // beside it, is passed then (see `weighOff`).
+    const offAt = offRef.current
+    const phase = offAt.phase
+    const jumped = phase === 'on' && offAt.near > 0
     const onRoute = phase === 'on'
     const backOn = phase === 'rejoined'
-    const reallyPassed = (o: Occurrence) => onRoute || byPosition(o, radius) || (backOn && o.stop.type === 'bundle')
+    const reallyPassed = (o: Occurrence) => (onRoute && !(jumped && o.stop.type === 'block')) || byPosition(o, radius) || (backOn && o.stop.type === 'bundle')
     let goneBy: Occurrence[] = []
     if (left.length) {
       setQueue((q) => q.filter((o) => !gone.has(o.key)))
       for (const l of left) {
         if (l.exit === 'back' || (l.exit === 'passed' && !reallyPassed(l.o))) {
+          // An apartment block driven past with its alert up, back on the route somewhere else or being taken back from there, is kept for *Carry on
+          // from here* (see `waitPassed`); so is one driven past before the round asks, back on the route but still off it, or with a jump along it
+          // held back, while the fixes on it are counted towards asking (see `stepOff` and `stepOn`). Driving back along the route towards the place
+          // left, it is backed away from, which is not kept.
+          const asking = backOn || jumped || phase === 'returning' || (phase === 'off' && offAt.near > 0)
+          if (asking && l.exit === 'passed' && l.o.stop.type === 'block' && seen.current.has(l.o.key) && !waitPassedRef.current.has(l.o.key)) {
+            waitPassedRef.current = new Set([...waitPassedRef.current, l.o.key])
+            setWaitPassed(waitPassedRef.current)
+          }
           seen.current.delete(l.o.key)
           announced.current.delete(l.o.key)
           heldRef.current.delete(l.o.key)
@@ -762,9 +921,11 @@ export function Round({
     let done: ReadonlySet<string> = handled
     if (settled.done.length) {
       // A pass of a bundle that goes by takes the earlier passes of the stop with it: those driven by while it was not next would keep it to do for ever.
+      // An apartment block driven past with its alert up takes every other pass of it: it alerts only until it has been passed once (see blockPasses.ts).
       const keys = settled.done.map((o) => o.key)
-      done = new Set([...handled, ...keys, ...earlierPasses(occs, keys, handled)])
-      saveRound([...done], savedFurthest.current, settled.missed)
+      const passed = passedBlocks(settled.done, seen.current)
+      done = new Set([...handled, ...keys, ...earlierPasses(occs, keys, handled), ...blockOthers(allOccs, passed)])
+      saveRound([...done], savedFurthest.current, settled.missed, passed)
       if (settled.missed.length) setToast({ message: missedNotice(settled.missed.map(nameOf)) })
     }
 
@@ -780,13 +941,14 @@ export function Round({
     // confirmed: the stops in between would be neither done nor alerting, so they count as gone by (if the car is not far from the spot). It builds on the stops
     // just done, for the same reason. A poorer fix waits for the next: it can be thrown past a house the car has not got to. No bundle counts: that fix is no proof the car
     // drove the stretch, as one crossing the road on the way to the spot has not, so a next bundle in it stays next, alerts by place if the car comes to it, and is told of below if it is left behind.
+    // Nor does a stop whose alert is up: it goes as the car leaves its zone, and an apartment block is passed then (one kept up by a carry-on, see `restartAt`).
     const from = restartRef.current
     let unseen: string[] = []
     if (from !== null && !progress.lost && goodFix) {
       restartRef.current = null
       const ahead = progress.along - from
       if (ahead > 0 && ahead < CATCH_UP_M) {
-        const gone = caughtUp(occs, done, progress.along, radius)
+        const gone = caughtUp(occs, done, progress.along, radius).filter((key) => !seen.current.has(key))
         if (gone.length) {
           done = new Set([...done, ...gone])
           saveRound([...done], savedFurthest.current)
@@ -804,7 +966,23 @@ export function Round({
     lastJudged.current = !judged ? null : goodFix ? { reach, next, at: pos } : lastJudged.current
     // The passes that may alert, with the list as it stands after the stops done just now: a bundle next from this fix on alerts on this fix, if the car is beside it.
     const gated = gatedOccurrences(occs, next, done, reach, radius)
-    const fresh = approachingOccurrences(driverAt, pos, gated, done, radius, progress.accuracy).filter((o) => !seen.current.has(o.key))
+    // A pass of an apartment block that comes into reach while another pass of it has come up and is not settled yet (the two ends of a court, close
+    // together, each thrown) waits: that pass, driven past, settles it (see blockPasses.ts), and one backed away from or written off leaves it free to
+    // come up. It goes by `seen`, not by what is up, as a pass put by over a turn round not sure yet is in `seen` until the turn settles or undoes it.
+    // Of two passes of one block that come into reach on the same fix, only the first comes up. So, too, for a block driven past with its alert up while
+    // the round waits for the driver back on the route somewhere else, or takes them back from there (see `waitPassed`): its other passes wait with it,
+    // until *Carry on from here* settles them, or the driver is back where the route was left and it is still to come.
+    const blockUp = new Set([
+      ...occs.filter((o) => o.stop.type === 'block' && seen.current.has(o.key) && !done.has(o.key)).map((o) => o.stop.id),
+      ...allOccs.filter((o) => waitPassedRef.current.has(o.key)).map((o) => o.stop.id),
+    ])
+    const fresh = approachingOccurrences(driverAt, pos, gated, done, radius, progress.accuracy).filter((o) => {
+      if (seen.current.has(o.key)) return false
+      if (o.stop.type !== 'block') return true
+      if (blockUp.has(o.stop.id)) return false
+      blockUp.add(o.stop.id)
+      return true
+    })
     let beepSeconds = 0
     if (fresh.length) {
       fresh.forEach((o) => seen.current.add(o.key))
@@ -895,7 +1073,10 @@ export function Round({
       held: heldRef.current,
       driver: { idx: progress.idx, along: progress.along, driven: progress.furthest, pos, heading: headingDeg },
     })
-    for (const key of plan.announce) announced.current.add(key)
+    for (const key of plan.announce) {
+      announced.current.add(key)
+      alertWords.current.set(key, plan.text)
+    }
     heldRef.current = new Set(plan.held)
     // Said whole, so the next alert waits for them instead of cutting them short; a no-throw row is a warning, which cuts off any other
     // alert's words and goes before them, but waits for a side word being said or asked before it (see `SayOptions.warning`); on this fix
@@ -928,11 +1109,10 @@ export function Round({
   if (stillAway !== putAway) setPutAway(stillAway)
   // On the map, the houses the alert is for stand out, with their numbers.
   const activeStops = row.map((o) => o.stop.id)
-  // Off the route: a line from the phone to where the route was left, and how far and which way that is.
+  // Off the route: how far and which way it is to where the route was left (the map's line there is further down).
   const leftAt = off.left
   const guiding = (off.phase === 'off' || off.phase === 'returning') && progress && leftAt
   const leftPoint = guiding ? (snapAtDistance(route.points, leftAt.along)?.point ?? leftAt.at) : null
-  const guide = guiding && leftPoint ? { from: progress.at, to: leftPoint } : null
   const guideInfo = guiding && leftPoint ? guideToLeft(progress.at, { ...leftAt, at: leftPoint }, headingDeg ?? mapHeading) : null
   // A stop off the route is met by where the driver is: its distance is how far off it is, and its side is the side it is on
   // as the driver comes up to it. One along the route has a distance and a side along the route.
@@ -947,7 +1127,13 @@ export function Round({
   // driven twice it is the turn for the pass being driven that shows (the next turn by place only when none agrees with the heading).
   // The turns are the named ones, so the street each leads into comes with it.
   const transit = side === 'transit'
-  const onTrack = off.phase === 'on' && !!progress && onTheRoute(progress.gap, progress.accuracy, progress.lost)
+  // Holding back a jump to another part of the route (see `stepOn` in offRoute.ts), the place along the route is the new one, which is not believed
+  // yet: that is a part of the route that is not where the route was left, and the turns would be for it. The hold is the map's (see `keptPlace` in
+  // mapNext.ts), so a fix in the middle of it that can't be put on the route does not bring the turns from the guessed place back for a fix or two.
+  const heldAt = keptPlace(mapHold, off)
+  if (heldAt !== mapHold) setMapHold(heldAt)
+  const holding = off.phase === 'on' && heldAt !== null
+  const onTrack = off.phase === 'on' && !holding && !!progress && onTheRoute(progress.gap, progress.accuracy, progress.lost)
   const guidance = guidanceToShow(named, { onTrack, transit, along, routeEnd: track.cum[track.cum.length - 1] ?? 0, heading: headingDeg, after: driven - TURN_PASSED_M, reached: driven })
   // The turn the card is for and the voice speaks of, however it is shown: the turn itself, or the turn a straight leads to.
   const guided = guidance ? guidedTurn(guidance) : null
@@ -956,6 +1142,16 @@ export function Round({
   const nextAhead = guided?.ahead ?? 0
   // The street it leads into, when that is known and is not the road already being driven.
   const nextStreet = guided?.turn.street ?? null
+
+  // What the map shows of where the app has you (see mapNext.ts). The bold line of the next part starts where it has you while you are on the route
+  // with a good fix (as for the turn card) and the phone's heading agrees with the way the route runs there; and at the place you left the route while
+  // that is kept (off it, being taken back, back on it somewhere else, or a jump along it held, through a fix that can't be put on the route too),
+  // with the guide line back to it and the part skipped not faded, so it is never drawn on from a place the app has only guessed. The turn the card
+  // shows is drawn big, but not while the place left is kept (nor does the card show one then).
+  const nextFrom = nextAnchor(off, progress ? { along, onTrack, agrees: headingAgrees(track, along, headingDeg, fix?.speed ?? null) } : null, heldAt)
+  const mapDriven = mapDrivenM(driven, heldAt)
+  const mapGuide = heldAt && progress ? { from: progress.at, along: heldAt.along } : null
+  const mapTurn = !heldAt && guidance?.kind === 'turn' ? guidance.turn : null
 
   // With the voice on, each turn is said twice: a warning when it comes into view, and the last word as it is reached. On a stretch of
   // transit it is also said at about a kilometre and at 500 m. Only the cue for where the turn is now is said, so a turn first met part
@@ -1031,7 +1227,10 @@ export function Round({
     })
     heldRef.current = new Set(plan.held)
     if (plan.text) {
-      for (const key of plan.announce) announced.current.add(key)
+      for (const key of plan.announce) {
+        announced.current.add(key)
+        alertWords.current.set(key, plan.text)
+      }
       const named = keepPlaced(occs, showing)
       say(plan.text, { urgent: true, whole: true, warning: plan.noThrow, stale: alertWordsStale(plan.announce, named, () => progressRef.current, radius), retryStale: plan.noThrow ? alertWordsLevel(plan.announce, named, () => progressRef.current, radius) : undefined })
       return
@@ -1094,9 +1293,28 @@ export function Round({
    */
   const restartAt = (metres: number, skip: boolean, keepBundles = false) => {
     // A turn round not sure yet is taken as it stands (see `endTurnHold`): what it held or put by that the driver has gone by is done, a bundle
-    // among it missed, before the spot decides the stops (and keeps those before it so).
+    // among it missed and an apartment block among it passed, with its other passes (see blockPasses.ts), before the spot decides the stops (and
+    // keeps those before it so).
     const ended = doneNow([], endTurnHold(turnHold.current, progressRef.current?.along ?? 0, queueRef.current, radius), handledRef.current, true, radius)
-    if (ended.done.length) saveRound([...handledRef.current, ...ended.done.map((o) => o.key)], savedFurthest.current, ended.missed)
+    if (ended.done.length) {
+      const passed = passedBlocks(ended.done, seen.current)
+      saveRound([...handledRef.current, ...ended.done.map((o) => o.key), ...blockOthers(allOccs, passed)], savedFurthest.current, ended.missed, passed)
+    }
+    // Carrying on from where the driver came back onto the route, or skipping, an apartment block they drove past with its alert up while the round
+    // waited for them is passed, if it is before the spot (see `waitPassed` and `keptBefore`), so its other passes are done too. Carrying on, so is
+    // one whose alert is still waiting to go, that the car is already past (see `blocksUpBehind`); one less far past it than that, or still ahead, the
+    // carry-on counts as still to come, so its alert stays up (`stayUp`), and it is passed as the car drives on. A start counts none.
+    const slack = slackFor(radius)
+    const upNow = queueRef.current.filter((o) => seen.current.has(o.key))
+    const passedWaiting = skip ? [...new Set([...keptBefore(occs, waitPassedRef.current, metres, slack), ...(keepBundles ? blocksUpBehind(upNow, metres, slack, radius) : [])])] : []
+    const stayUp = keepBundles ? upNow.filter((o) => o.stop.type === 'block' && !byPosition(o, radius) && o.at >= metres - slack) : []
+    const stayAnnounced = stayUp.filter((o) => announced.current.has(o.key))
+    const stayHeld = stayUp.filter((o) => heldRef.current.has(o.key))
+    const cameUp = leftUpRef.current
+    waitPassedRef.current = NONE_PASSED
+    setWaitPassed(NONE_PASSED)
+    leftUpRef.current = NONE_PASSED
+    setLeftUp(NONE_PASSED)
     turnHold.current = null
     setTurnHeld(NOTHING_HELD)
     seen.current.clear()
@@ -1139,23 +1357,41 @@ export function Round({
     heldRef.current.clear()
     // The side where the round starts is said once the phone is there.
     sideCueRef.current.reset()
-    stopSpeaking()
-    setQueue([])
-    // A pass kept on the leg of a court still ahead (see `keepAlertsAhead`) is kept so from the spot: a skip back before the court puts it
-    // back on the way in, which the car passes again, and a fresh start (at 0) gives the passes as `alertable` has them.
-    const based = keepAlertsAhead(route, allOccs, occs, fresh, metres, radius).occs
-    setLegs({ fresh, occs: based })
+    const lost = new Set(stopSpeaking())
+    for (const o of stayUp) seen.current.add(o.key)
+    // An alert kept up keeps its words: words waiting for the side to be thrown still wait for it, and words just cut off by the tap, or dropped
+    // before their turn, are said once more. It is not come up again, so there is no second beep.
+    for (const o of stayAnnounced) {
+      const words = alertWords.current.get(o.key)
+      if (words !== undefined && lost.has(words)) heldRef.current.add(o.key)
+      else announced.current.add(o.key)
+    }
+    for (const o of stayHeld) heldRef.current.add(o.key)
+    setQueue(stayUp)
     // Skipping keeps the bundles dropped or missed before the spot (and forgets those after it, which come up again); carrying on keeps them all; a fresh start forgets all.
+    const anew = freshStart(skip, finishedRef.current || overButBundlesRef.current)
+    const had = new Set(anew ? [] : (roundRef.current.passedBlocks ?? []))
+    const passing = passedWaiting.filter((key) => !had.has(key))
+    // A pass kept on the leg of a court still ahead (see `keepAlertsAhead`) is kept so from the spot: a skip back before the court puts it
+    // back on the way in, which the car passes again, and a fresh start (at 0) gives the passes as `alertable` has them. An apartment block on
+    // no side thrown whose one alerting pass the spot writes off unseen alerts where the route passes it next (see `keepUnthrownAhead`): not one whose
+    // alert was up as the car left the route (see `leftUp`), nor one already done, which the spot does not write off.
+    const based = keepUnthrownAhead(
+      route,
+      allOccs,
+      keepAlertsAhead(route, allOccs, occs, fresh, metres, radius).occs,
+      metres,
+      radius,
+      new Set([...had, ...passing, ...(anew ? [] : [...cameUp, ...handledRef.current])]),
+    )
+    setLegs({ fresh, occs: based })
     // What that makes of the passes at the head of a court is kept with the round, in place of what it had (a fresh start has none).
-    const next = withCourtLegs(restartedRound(roundRef.current, based, metres, slackFor(radius), freshStart(skip, finishedRef.current || overButBundlesRef.current), keepBundles), courtLegsOf(fresh, based))
+    const kept = passing.length ? { ...roundRef.current, passedBlocks: [...(roundRef.current.passedBlocks ?? []), ...passing] } : roundRef.current
+    const next = withCourtLegs(restartedRound(kept, based, metres, slack, anew, keepBundles), courtLegsOf(fresh, based))
     // A drop that is kept can still be taken back whole, with every pass it settled, until the driver leaves the Round tab.
     beforeDrop.current = keptBeforeDrop(beforeDrop.current, next)
     commitRound(next)
   }
-
-  useLayoutEffect(() => {
-    restartAtRef.current = restartAt
-  })
 
   /** Forget this run's progress, so every special stop counts as not done again. */
   const resetRun = () => restartAt(0, false)
@@ -1212,10 +1448,64 @@ export function Round({
     go()
   }
 
-  /** What carrying on from `metres` along the route does to the stops: those before it not yet done count as done, and done ones after it come up again. With `keepBundles`, as it does, no bundle is among them. */
+  /**
+   * The round, the stops done and the passes alerted for, as a skip or a carry-on to `metres` along the route that counts the apartment blocks
+   * `passed` as driven past finds them (see `restartAt`), for what the words before it say it does. `anew` for a start that begins a new round
+   * (see `freshStart`): no apartment block is taken as passed or done then, so one on no side thrown whose one alerting pass is before the spot
+   * alerts where the route passes it next, as the start has it.
+   */
+  const restartedAt = (metres: number, passed: string[], anew = false) => {
+    const asPassed = passed.length
+      ? { round: { ...round, passedBlocks: [...(round.passedBlocks ?? []), ...passed] }, handled: new Set([...handled, ...passed, ...blockOthers(allOccs, passed)]) }
+      : { round, handled }
+    const kept = anew ? new Set(passed) : new Set([...(asPassed.round.passedBlocks ?? []), ...leftUp, ...handled])
+    return { ...asPassed, occs: keepUnthrownAhead(route, allOccs, occs, metres, radius, kept) }
+  }
+
+  /**
+   * How many stops skipping, or carrying on, to `metres` along the route counts as done and how many it brings up again, as `restartAt` does it, for the
+   * Skip dialog and the picker's sheet before it (see `skipEffect`).
+   */
+  const skipCounts = (metres: number, keepBundles = false) => {
+    const slack = slackFor(radius)
+    const at = restartedAt(metres, [...new Set([...keptBefore(occs, waitPassed, metres, slack), ...(keepBundles ? blocksUpBehind(queue, metres, slack, radius) : [])])])
+    return restartEffect(at.round, at.occs, at.handled, metres, slack, false, keepBundles)
+  }
+
+  /** The same for a start part way, from Choose Where to Start, which begins a new round on one that is over (see `freshStart`), as `beginAt` does it. */
+  const startCounts = (metres: number) => {
+    const anew = freshStart(false, finished || overButBundles)
+    const at = restartedAt(metres, [], anew)
+    return restartEffect(at.round, at.occs, at.handled, metres, slackFor(radius), anew)
+  }
+
+  /**
+   * What skipping, or carrying on, to `metres` along the route does to the stops: those before it not yet done count as done, and done ones after it come
+   * up again, but for the apartment blocks it counts as driven past (see `restartAt`). With `keepBundles`, as carrying on does, no bundle is among them.
+   */
   const skipEffect = (metres: number, keepBundles = false): string => {
-    const { newly, back } = restartEffect(round, occs, handled, metres, slackFor(radius), false, keepBundles)
+    const { newly, back } = skipCounts(metres, keepBundles)
     return [newly > 0 ? `${plural(newly, 'stop', 'stops')} before it will count as done.` : '', back > 0 ? `${plural(back, 'stop', 'stops')} after it will come up again.` : ''].filter(Boolean).join(' ')
+  }
+
+  /**
+   * What carrying on from `to`, where the driver came back onto the route, does, for the banner: further on than `from` (where the route was left), the
+   * thrown street between, by side, and the stops it counts as done; earlier on, what it does to the stops. Every bundle is kept as it is, as carrying
+   * on keeps them (see `restartedRound`), so none is counted; but further on, a bundle drop not done with a pass in the part in between and none ahead
+   * is named, as it stays to do behind the car (see `carryOnWords`). An apartment block driven past with its alert up while the banner waited is passed,
+   * with its other passes, as carrying on counts it (see `waitPassed`, and `blocksUpBehind` for one whose alert is still waiting to go), so it is not
+   * counted as a stop skipped either.
+   */
+  const carryOnEffect = (from: number, to: number): string => {
+    const slack = slackFor(radius)
+    const at = restartedAt(to, [...new Set([...keptBefore(occs, waitPassed, to, slack), ...blocksUpBehind(queue, to, slack, radius)])])
+    const { newly, back } = restartEffect(at.round, at.occs, at.handled, to, slack, false, true)
+    if (to < from) return carryOnWords(null, newly, back)
+    const toDo = occs.filter((o) => o.stop.type === 'bundle' && !handled.has(o.key))
+    const ahead = new Set(toDo.filter((o) => o.at > to).map((o) => o.stop.id))
+    const behind = new Map(toDo.filter((o) => o.at >= from - slack && o.at <= to && !ahead.has(o.stop.id)).map((o) => [o.stop.id, o.stop]))
+    const names = [...behind.values()].map((s) => (s.label?.trim() || s.address?.trim() ? bundleNameOf(s) : null))
+    return carryOnWords(thrownBetween(route, track.cum, from, to), newly, back, names)
   }
 
   /** Skip to a spot while driving, once what it does to the stops done has been seen. */
@@ -1462,8 +1752,8 @@ export function Round({
   if (!started && picker === 'start') {
     return (
       <div className="screen">
-        {/* A start on a round over but for its bundles is a new round (see `freshStart`), so the picker works out what the spot does from none, or what it said would not be what happens. */}
-        <StartPicker route={route} sections={sections} occs={occs} handled={handled} round={overButBundles ? { handledStopIds: [] } : round} slack={slackFor(radius)} position={fix} mode="start" onPick={(m) => beginAt(m)} onClose={() => setPicker(null)} />
+        {/* A start on a round over, or over but for its bundles, is a new round (see `freshStart`), so the picker works out what the spot does from none, or what it said would not be what happens. */}
+        <StartPicker route={route} sections={sections} occs={occs} handled={handled} effect={startCounts} slack={slackFor(radius)} position={fix} mode="start" onPick={(m) => beginAt(m)} onClose={() => setPicker(null)} />
         {dialog}
       </div>
     )
@@ -1634,7 +1924,7 @@ export function Round({
         position={fix}
         handled={handled}
         reachM={reachM}
-        drivenM={driven}
+        drivenM={mapDriven}
         active={activeStops}
         follow={!overview}
         paused={freeLook}
@@ -1642,7 +1932,9 @@ export function Round({
         bottomPx={coverPx}
         headingUp={headingUp}
         heading={mapHeading}
-        guide={guide}
+        guide={mapGuide}
+        next={nextFrom}
+        turn={mapTurn}
         view={view}
         onUserMove={userMoved}
         outsideCredit
@@ -1677,7 +1969,8 @@ export function Round({
             moved={off.left ? progress.along - off.left.along : 0}
             leftAt={off.left?.along}
             nowAt={progress.along}
-            effect={off.phase === 'rejoined' ? skipEffect(progress.along, true) : undefined}
+            effect={off.phase !== 'rejoined' ? undefined : off.left ? carryOnEffect(off.left.along, progress.along) : skipEffect(progress.along, true)}
+            shaky={off.phase === 'rejoined' && off.rejoin?.shaky === true}
             onCarryOn={carryOnHereNow}
             onTakeBack={takeBackNow}
           />
@@ -1752,7 +2045,7 @@ export function Round({
       {bundlesOpen && <BundlesSheet rows={rows} order={bundleOrder} onOrder={changeOrder} onClose={() => setBundlesOpen(false)} onMark={markFromList} onUndo={takeBackDrop} />}
 
       {picker === 'jump' && (
-        <StartPicker route={route} sections={sections} occs={occs} handled={handled} round={round} slack={slackFor(radius)} position={fix} mode="jump" onPick={(m, name) => void skipTo(m, name)} onClose={() => setPicker(null)} />
+        <StartPicker route={route} sections={sections} occs={occs} handled={handled} effect={skipCounts} slack={slackFor(radius)} position={fix} mode="jump" onPick={(m, name) => void skipTo(m, name)} onClose={() => setPicker(null)} />
       )}
       {dialog}
     </div>

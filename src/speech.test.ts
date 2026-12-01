@@ -1466,6 +1466,27 @@ describe('stopping', () => {
     await advance(300)
     expect(log.filter((l) => l.startsWith('speak'))).toEqual(['speak Two.'])
   })
+
+  it('gives the words it cut off and those it dropped, but none that were said in full, so words that must be heard can be asked for again', async () => {
+    const { speaker, start, end } = fake({ keepAlive: true })
+    speaker.say('Turn left.')
+    await advance(300)
+    start()
+    end()
+    await advance(1000)
+    expect(speaker.stop()).toEqual([])
+    // Being said, and waiting behind them.
+    speaker.say('Apartment block, Lakeside, port.', { urgent: true, whole: true })
+    await advance(300)
+    start()
+    speaker.say('Turn right.')
+    expect(speaker.stop()).toEqual(['Apartment block, Lakeside, port.', 'Turn right.'])
+    expect(speaker.stop()).toEqual([])
+    // Still waiting out a beep before them.
+    speaker.say('Apartment block, Lakeside, port.', { urgent: true, whole: true, afterMs: 300 })
+    await advance(100)
+    expect(speaker.stop()).toEqual(['Apartment block, Lakeside, port.'])
+  })
 })
 
 describe('unlocking speech on a tap', () => {
@@ -1581,6 +1602,7 @@ describe('on the phone', () => {
       stopSpeaking()
       unlockSpeech()
     }).not.toThrow()
+    expect(stopSpeaking()).toEqual([])
   })
 
   it('does not throw when the phone refuses to speak', async () => {

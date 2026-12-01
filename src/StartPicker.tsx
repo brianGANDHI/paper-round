@@ -1,6 +1,4 @@
 import { useMemo, useRef, useState } from 'react'
-import { roundCounts } from './alerts'
-import { freshStart, restartEffect } from './bundleFlow'
 import { useDialogs } from './confirm'
 import { Icon } from './Icon'
 import { alongPath, cumulativeDistances, snapAtDistance, type Occurrence } from './geo'
@@ -9,8 +7,9 @@ import { MapView, type ViewCmd } from './MapView'
 import { resolveSections, sectionAt, sectionCalls, sectionNumberPrefix, sectionPoint, sectionStatus } from './namedSections'
 import { passesAt, passLabel } from './passChoice'
 import { formatDistance, nearestOnRoute, ON_ROUTE_M, sections as throwSections } from './routeEdit'
+import type { SheetSize } from './setupView'
 import { Sheet } from './ui'
-import type { NamedSection, Pt, Route, RoundState } from './types'
+import type { NamedSection, Pt, Route } from './types'
 
 interface Props {
   route: Route
@@ -19,8 +18,11 @@ interface Props {
   /** The stops that alert, by pass, and which of them are done now. */
   occs: readonly Occurrence[]
   handled: ReadonlySet<string>
-  /** The round as it is kept: what the spot does to the stops is worked out from it (the bundles dropped decide which done stops stay done). */
-  round: RoundState
+  /**
+   * What starting or skipping to a spot `metres` along the route does to the stops: how many not yet done will count as done, and how many done
+   * will come up again. The round works it out the way the start or the skip does it (see `restartedAt` in Round.tsx), so what is said is what happens.
+   */
+  effect: (metres: number) => { newly: number; back: number }
   /** How far before the spot a stop still counts as ahead of it, in metres: see `slackFor`. */
   slack: number
   /** Where the phone is, if it is known. */
@@ -32,8 +34,11 @@ interface Props {
   onClose: () => void
 }
 
+/** The picker's sheet is medium or tall, never down to its header alone, which has the button that picks the spot: a tap on the grabber goes from one to the other. */
+const PICKER_SIZES: readonly SheetSize[] = ['half', 'full']
+
 /** The map a spot on the route is picked on: tap the line, or choose a named section from the list. */
-export function StartPicker({ route, sections, occs, handled, round, slack, position, mode, onPick, onClose }: Props) {
+export function StartPicker({ route, sections, occs, handled, effect, slack, position, mode, onPick, onClose }: Props) {
   const [picked, setPicked] = useState<{ m: number; pos: Pt } | null>(null)
   const [view, setView] = useState<ViewCmd>()
   // On a short screen (a phone on its side) the header alone fills the usual height of the sheet, so it opens tall.
@@ -87,7 +92,7 @@ export function StartPicker({ route, sections, occs, handled, round, slack, posi
           : 'this spot'
   // What choosing the spot does to the stops: those before it count as done, and those after it that are done come up again.
   // It is worked out the way the round does it, so what is said is what happens (a stop whose drop stays keeps its later passes done too).
-  const { newly: newlyDone, back: comeBack } = picked ? restartEffect(round, occs, handled, picked.m, slack, freshStart(mode === 'jump', roundCounts(occs, handled).finished)) : { newly: 0, back: 0 }
+  const { newly: newlyDone, back: comeBack } = picked ? effect(picked.m) : { newly: 0, back: 0 }
 
   return (
     <div className="picker">
@@ -109,8 +114,9 @@ export function StartPicker({ route, sections, occs, handled, round, slack, posi
         Cancel
       </button>
       <Sheet
-        expanded={expanded}
-        onExpandedChange={setExpanded}
+        size={expanded ? 'full' : 'half'}
+        sizes={PICKER_SIZES}
+        onSizeChange={(size) => setExpanded(size === 'full')}
         header={
           <div className="picker-head">
             <div className="picker-title">{mode === 'start' ? 'Choose Where to Start' : 'Skip to a Spot or Section'}</div>

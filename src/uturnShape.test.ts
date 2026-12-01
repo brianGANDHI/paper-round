@@ -728,8 +728,6 @@ describe('the U-turn buttons on the drawing screen', () => {
     onDeletePoint: () => undefined,
     gpsError: null,
     onDraw: () => undefined,
-    onDone: () => undefined,
-    onUndo: () => undefined,
     onClear: () => undefined,
     onRecord: () => undefined,
     onStopRecord: () => undefined,

@@ -120,7 +120,6 @@ export default function App() {
         {tab === 'setup' && (
           <Setup
             route={current.route}
-            routeName={current.name}
             onChange={(r) => update((lib) => editActiveRoute(lib, r))}
             sections={current.sections ?? NONE}
             onSections={(s) => update((lib) => (lib.activeId === routeId ? setActiveSections(lib, s) : lib))}
@@ -128,7 +127,6 @@ export default function App() {
             onStreets={(s, points) => update((lib) => (lib.activeId === routeId && (!points || activeRoute(lib).route.points === points) ? setActiveStreets(lib, s) : lib))}
             bundleOrder={current.bundleOrder}
             onBundleOrder={onBundleOrder}
-            onGoRoutes={() => setTab('routes')}
             stretch={left ? setupStretch : null}
             onBackToPreview={
               left

@@ -553,6 +553,46 @@ export const stopName = (s: Pick<Stop, 'type' | 'label' | 'address'>): string =>
  */
 export const hasPapers = (type: StopType): boolean => type === 'bundle' || type === 'block'
 
+/**
+ * How many papers an apartment block gets, but for a few exceptions: two. A new block starts with this many, the Stops list can set every block to
+ * it, and a block with this many has a banner no taller than the other alerts, with the count in a small badge, and its count is not said.
+ */
+export const USUAL_BLOCK_PAPERS = 2
+
+/** Whether a stop is an apartment block with the usual papers (see `USUAL_BLOCK_PAPERS`): its banner is small and its count is not said. */
+export const usualBlock = (s: Pick<Stop, 'type' | 'qty'>): boolean => s.type === 'block' && s.qty === USUAL_BLOCK_PAPERS
+
+/**
+ * What a Papers box holds once the kind of stop is changed from `from` to `to`: an apartment block chosen with the box empty starts at the usual
+ * papers (two), and that two goes again when another kind is chosen, as a bundle drop's count is its own. Only the two the app filled in goes
+ * (`filled`: the box holds the two it filled in, for a block chosen with it empty or an address looked up for a block, and it has not been typed in
+ * since): a two the driver typed stays, as anything else typed does. The box can still be emptied for a block with no amount.
+ */
+export function papersFor(from: StopType, to: StopType, typed: string, filled = false): string {
+  const usual = String(USUAL_BLOCK_PAPERS)
+  if (to === 'block' && from !== 'block' && !typed.trim()) return usual
+  if (from === 'block' && to !== 'block' && filled && typed.trim() === usual) return ''
+  return typed
+}
+
+/**
+ * Whether a Papers box holds the two the app filled in (see `papersFor`) once the kind of stop is changed from `from` to `to`, from what it held
+ * (`typed`) and whether that was filled in: it is when the change fills it in, it is not once the change takes it out, and otherwise it is as it was.
+ */
+export function papersFilled(from: StopType, to: StopType, typed: string, filled = false): boolean {
+  const next = papersFor(from, to, typed, filled)
+  return next === typed ? filled : to === 'block'
+}
+
+/** The apartment blocks of a route that do not have the usual papers (see `USUAL_BLOCK_PAPERS`), with no amount included. */
+export const unusualBlocks = (route: Pick<Route, 'stops'>): Stop[] => route.stops.filter((s) => s.type === 'block' && !usualBlock(s))
+
+/** The route with every apartment block set to the usual papers (see `USUAL_BLOCK_PAPERS`). The route is the same one when every block has them. */
+export function blocksToUsual(route: Route): Route {
+  if (!unusualBlocks(route).length) return route
+  return { ...route, stops: route.stops.map((s) => (s.type === 'block' && !usualBlock(s) ? { ...s, qty: USUAL_BLOCK_PAPERS } : s)) }
+}
+
 /** The address to show under a stop's name, which is only when it has both: with no name the address is the name. */
 export const stopWhere = (s: Pick<Stop, 'label' | 'address'>): string | null => (s.label && s.address ? s.address : null)
 

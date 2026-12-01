@@ -15,8 +15,14 @@ interface Props {
   moved?: number
   leftAt?: number
   nowAt?: number
-  /** What carrying on from here would do to the stops, in words, while waiting after a rejoin. */
+  /** What carrying on from here would do, in words, while waiting after a rejoin: the thrown street and the stops it skips (see `carryOnWords`). */
   effect?: string
+  /**
+   * While waiting after a rejoin: whether the rejoining was shaky (see `shakyAt` in offRoute.ts), or the question is asked again with the place
+   * left of one (see `OffState.fromShaky`): the phone lost GPS, or had a poor signal, just before, so the question may be a false one, and the
+   * banner says so. It waits for a tap either way.
+   */
+  shaky?: boolean
   onCarryOn: () => void
   onTakeBack: () => void
 }
@@ -24,9 +30,10 @@ interface Props {
 /**
  * The warning for leaving the route: an amber banner under the side and the next turn. While off, or heading back, it says how far
  * it is to where the route was left and which way; the line on the map runs there too. Back on the route somewhere else, it has two
- * buttons, since the app can't know whether the driver meant to skip the part in between.
+ * buttons, since the app can't know whether the driver meant to skip the part in between, and it waits for one. After a shaky rejoining
+ * it says why the question may be a false one, and what to do about that.
  */
-export function OffRouteBanner({ phase, metres, where = null, moved = 0, leftAt = 0, nowAt = 0, effect, onCarryOn, onTakeBack }: Props) {
+export function OffRouteBanner({ phase, metres, where = null, moved = 0, leftAt = 0, nowAt = 0, effect, shaky = false, onCarryOn, onTakeBack }: Props) {
   if (phase === 'rejoined') {
     const further = moved >= 0
     return (
@@ -42,9 +49,17 @@ export function OffRouteBanner({ phase, metres, where = null, moved = 0, leftAt 
           {/* The places change with every fix: they are not read out again each time. */}
           <div className="off-sub" aria-live="off">
             You left it at {formatDistance(leftAt)} and are now at {formatDistance(nowAt)}.
-            {effect && ` If you carry on from here, ${effect[0].toLowerCase()}${effect.slice(1)}`}
+            {effect && ` ${effect}`}
           </div>
-          <div className="off-sub">Left alone, it carries on from here after about a minute.</div>
+          <div className="off-sub">
+            {shaky
+              ? further
+                ? 'The phone lost GPS, or had a poor signal, just before. If you drove the part in between, tap Carry on from here.'
+                : 'The phone lost GPS, or had a poor signal, just before. If you have not driven the part in between yet, tap Carry on from here.'
+              : further
+                ? 'Tap Carry on from here to skip the part in between.'
+                : 'Tap Carry on from here to drive the part in between again.'}
+          </div>
           <div className="off-actions">
             <button className="off-btn solid" onClick={onCarryOn}>
               Carry on from here

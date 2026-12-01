@@ -1,5 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { BLOCK_GLYPH, BLOCK_MARK_HTML, BLOCK_MARK_PX, BLOCK_PANE, blockMarkClass, LEAFLET_Z, LINE_PANES, lineStyle, SIDE_COLOR, SIDE_PILL, STOP_COLOR } from './colors'
+import {
+  BLOCK_GLYPH,
+  BLOCK_MARK_HTML,
+  BLOCK_MARK_PX,
+  BLOCK_PANE,
+  blockMarkClass,
+  GUIDE_COLOR,
+  GUIDE_LINE,
+  LEAFLET_Z,
+  LINE_PANES,
+  lineStyle,
+  NAV_DARK,
+  NEXT_LINE,
+  NEXT_MARK_PANE,
+  SIDE_COLOR,
+  SIDE_PILL,
+  STOP_COLOR,
+  TURN_LINE,
+} from './colors'
 import type { Side } from './types'
 
 const SIDES: Side[] = ['both', 'left', 'right', 'transit']
@@ -202,5 +220,77 @@ describe('the panes the route is drawn in', () => {
   it('gives every pane a different z-index, so the order never depends on which was made first', () => {
     const zs = panes.map((p) => p.zIndex)
     expect(new Set(zs).size).toBe(zs.length)
+  })
+})
+
+describe("the panes of the round's own lines and their marks", () => {
+  const RESERVED = ['mapPane', 'markerPane', 'overlayPane', 'popupPane', 'shadowPane', 'tilePane', 'tooltipPane']
+
+  it('draws the next part, the turn and the guide back over every line of the route, and under the apartment blocks, the stops and the dot', () => {
+    for (const pane of [LINE_PANES.highlight, LINE_PANES.driven, LINE_PANES.aheadCasing, LINE_PANES.ahead]) expect(LINE_PANES.next.zIndex).toBeGreaterThan(pane.zIndex)
+    expect(LINE_PANES.next.zIndex).toBeLessThan(BLOCK_PANE.zIndex)
+    expect(LINE_PANES.next.zIndex).toBeLessThan(LEAFLET_Z.overlay)
+  })
+
+  it('has their marks over those lines and under the apartment blocks, the stops and the dot, not over everything as the arrows are', () => {
+    expect(NEXT_MARK_PANE.zIndex).toBeGreaterThan(LINE_PANES.next.zIndex)
+    expect(NEXT_MARK_PANE.zIndex).toBeLessThan(BLOCK_PANE.zIndex)
+    expect(NEXT_MARK_PANE.zIndex).toBeLessThan(LEAFLET_Z.overlay)
+  })
+
+  it('gives each a name and a z-index of its own, plain and none of Leaflet default panes', () => {
+    const all = [...Object.values(LINE_PANES), BLOCK_PANE, NEXT_MARK_PANE]
+    expect(new Set(all.map((p) => p.name)).size).toBe(all.length)
+    expect(new Set(all.map((p) => p.zIndex)).size).toBe(all.length)
+    for (const name of [LINE_PANES.next.name, NEXT_MARK_PANE.name]) {
+      expect(name).toMatch(/^[a-z][a-z-]*$/)
+      expect(RESERVED).not.toContain(name)
+    }
+  })
+})
+
+describe("how the round's own lines are drawn", () => {
+  it('has each on a dark casing wider than its line', () => {
+    for (const style of [NEXT_LINE, TURN_LINE, GUIDE_LINE]) {
+      expect(style.casing.color).toBe(NAV_DARK)
+      expect(style.casing.weight).toBeGreaterThan(style.line.weight)
+      expect(style.casing.opacity).toBeGreaterThanOrEqual(0.8)
+    }
+  })
+
+  it('draws the next part bolder than any part of the route, so the way on stands out from a street crossing it or beside it', () => {
+    for (const side of SIDES) {
+      expect(NEXT_LINE.line.weight).toBeGreaterThan(lineStyle(side).line.weight)
+      expect(NEXT_LINE.casing.weight).toBeGreaterThan(lineStyle(side).casing.weight)
+    }
+    // In the side's own colour, which it is given where it is drawn.
+    expect(NEXT_LINE.line.color).toBeUndefined()
+  })
+
+  it('draws the turn white within the next part, so the corner reads over the side colour', () => {
+    expect(TURN_LINE.line.color).toBe(WHITE)
+    expect(TURN_LINE.casing.weight).toBeLessThanOrEqual(NEXT_LINE.casing.weight)
+    expect(TURN_LINE.casing.weight).toBeGreaterThan(NEXT_LINE.line.weight)
+  })
+
+  it('keeps the guide line in its amber, bolder than it was (a dotted 4 on a white 8): long dashes on a solid dark casing', () => {
+    expect(GUIDE_COLOR).toBe(GUIDE)
+    expect(GUIDE_LINE.line.color).toBe(GUIDE)
+    expect(GUIDE_LINE.line.weight).toBeGreaterThan(4)
+    expect(GUIDE_LINE.casing.weight).toBeGreaterThan(8)
+    expect(Object.keys(GUIDE_LINE.line).sort()).toEqual(['color', 'dashArray', 'weight'])
+    // Dashes longer than the gaps between them, which the round ends of the dashes shorten by the line's width.
+    const [dash, gap] = GUIDE_LINE.line.dashArray!.split(' ').map(Number)
+    expect(dash + GUIDE_LINE.line.weight).toBeGreaterThan(gap - GUIDE_LINE.line.weight)
+    expect(gap - GUIDE_LINE.line.weight).toBeGreaterThanOrEqual(4)
+    // Readable on the light map and on its dark casing.
+    expect(contrast(GUIDE, NAV_DARK)).toBeGreaterThanOrEqual(3)
+  })
+
+  it("dashes the guide line because its amber is close to the starboard side's orange, and dashes no other line, so it is never taken for a street of the route", () => {
+    expect(hueGap(GUIDE, SIDE_COLOR.right)).toBeLessThan(30)
+    expect(GUIDE_LINE.line.dashArray).toBeTruthy()
+    for (const style of [NEXT_LINE, TURN_LINE]) expect(style.line).not.toHaveProperty('dashArray')
+    for (const side of SIDES) expect(lineStyle(side).line).not.toHaveProperty('dashArray')
   })
 })

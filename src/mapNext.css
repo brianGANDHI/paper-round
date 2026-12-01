@@ -1,0 +1,58 @@
+/*
+ * The marks on the round's own lines (see mapNext.ts and MapView.tsx): the chevrons along the bold line of the next part, the arrowhead of the turn
+ * drawn big, and the ring where the route was left. Each is turned by the way it points, set on its own span, and goes round with the map when the
+ * map is turned to the heading, as the route's direction arrows do. None of them takes a touch.
+ */
+.next-chevron span,
+.turn-head span {
+  display: block;
+  pointer-events: none;
+}
+
+.next-chevron svg,
+.turn-head svg {
+  display: block;
+}
+
+/* Zoomed out past street level the chevrons, 30 m apart, would run together over the bold line's colour: they are left off (see `ChevronZoom`). */
+.next-far .next-chevron {
+  display: none;
+}
+
+/* The arrowhead stands off the map a little, as the turn's line does with its dark casing. */
+.turn-head svg {
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.45));
+}
+
+.guide-end {
+  pointer-events: none;
+}
+
+/* A ring wider than a stop's, in the guide line's amber (set where it is made) with a dark edge either side, pulsing as the ring round an alert's house does. */
+.guide-end-ring {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  border: 5px solid;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2px rgba(28, 28, 30, 0.85),
+    inset 0 0 0 2px rgba(28, 28, 30, 0.85);
+  animation: pulse 1.1s ease-in-out infinite;
+}
+
+/* The place itself: an amber dot with a white edge, as the guide line's end always had. */
+.guide-end-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+}

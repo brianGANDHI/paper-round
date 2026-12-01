@@ -493,8 +493,9 @@ describe('the stylesheet of the apartment block alert', () => {
 
   it('keeps the list of bundles and the menu clear of it when they come up over it, as they are of the Dropped button', () => {
     const portrait = media(blockCss, 'not all and (orientation: landscape) and (max-height: 600px)')
-    expect(portrait).toContain('.screen:has(.stop-alert.teal) .bundles-sheet')
-    expect(portrait).toContain('.screen:has(.stop-alert.teal) .round-menu')
+    // Not for a block with the usual two papers, whose banner is no taller than the other alerts.
+    expect(portrait).toContain('.screen:has(.stop-alert.teal:not(.small)) .bundles-sheet')
+    expect(portrait).toContain('.screen:has(.stop-alert.teal:not(.small)) .round-menu')
     expect(portrait).toMatch(/max-height:\s*calc\(100% - 330px\)/)
   })
 })
@@ -739,7 +740,8 @@ describe('the list of stops on the route', () => {
   }
 
   it('lists an apartment block with its name, the papers it gets and the teal of its marker', () => {
-    const [row] = rows(list(road('left', { id: 'k', type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, label: 'Lakeside Apartments', address: '12 Oak Road', qty: 12 })))
+    // Both sides thrown, so its side is: on no side thrown it would be flagged (see below).
+    const [row] = rows(list(road('both', { id: 'k', type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, label: 'Lakeside Apartments', address: '12 Oak Road', qty: 12 })))
     expect(row).toContain('Lakeside Apartments')
     expect(row).toContain('12 papers')
     expect(row).toContain(`background:${STOP_COLOR.block}`)
@@ -758,7 +760,7 @@ describe('the list of stops on the route', () => {
 
   it('shows the side an apartment block is on, and asks for one when the map cannot tell', () => {
     const [beside, on] = rows(
-      list(road('left', { id: 'k', type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, qty: 5 }, { id: 'o', type: 'block', lat: 51.0035, lng: 0, pathIdx: 3, qty: 5 })),
+      list(road('both', { id: 'k', type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, qty: 5 }, { id: 'o', type: 'block', lat: 51.0035, lng: 0, pathIdx: 3, qty: 5 })),
     )
     expect(chip(beside)).toEqual({ label: 'Starboard', warn: false })
     expect(chip(on)).toEqual({ label: 'Set side', warn: true })
@@ -858,5 +860,163 @@ describe('the list of stops on the route', () => {
       const [row] = rows(list(road('transit', house('on', 51.0025, 0))))
       expect(chip(row).warn).toBe(false)
     })
+  })
+
+  describe('an apartment block on no side thrown', () => {
+    // On the right of a road thrown to the left: its side is thrown on no pass, so it alerts on its first anyway.
+    const off = (extra: Partial<Stop> = {}): Stop => ({ id: 'k', type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, label: 'Lakeside Apartments', qty: 2, ...extra })
+
+    it('is shown in orange, with what to check, and its side asks to be looked at', () => {
+      const [row] = rows(list(road('left', off())))
+      expect(row).toContain('<span class="warn-text">never on a side you throw, so it alerts on its first pass anyway. Check its side.</span>')
+      expect(chip(row)).toEqual({ label: 'Starboard', warn: true })
+    })
+
+    it('is told so on a road that is all transit, where the side is no help, so the side does not ask', () => {
+      const [row] = rows(list(road('transit', off())))
+      expect(row).toContain('<span class="warn-text">only on transit, so it alerts on its first pass anyway. Check the throw side there.</span>')
+      expect(chip(row).warn).toBe(false)
+    })
+
+    it('is counted in the note under the list', () => {
+      expect(list(road('left', off()))).toContain('1 apartment block is never on a side you throw, so it alerts on its first pass anyway: it is in orange above.')
+    })
+
+    it('is not flagged where its side is thrown', () => {
+      for (const side of ['right', 'both'] as const) {
+        const out = list(road(side, off()))
+        expect(rows(out)[0], side).not.toContain('warn-text')
+        expect(out, side).not.toContain('in orange above')
+      }
+    })
+  })
+})
+
+describe('the alert for an apartment block with the usual two papers', () => {
+  const pair: Stop = { ...flats, qty: 2 }
+
+  it('is the teal alert at the height of the others: no panel, and the two in a small badge beside its name', () => {
+    const out = alert(pair)
+    expect(out).toMatch(/class="stop-alert teal small\b/)
+    expect(out).not.toContain('block-papers')
+    expect(out).not.toContain('block-body')
+    expect(out).toContain('<span class="stop-alert-qty">2 papers</span>')
+    expect(out.indexOf('stop-alert-qty')).toBeGreaterThan(out.indexOf('stop-alert-name'))
+  })
+
+  it('keeps the big panel, and no badge, for any other count', () => {
+    for (const qty of [1, 3, 12]) {
+      const out = alert({ ...flats, qty })
+      expect(out, `${qty}`).not.toMatch(/class="stop-alert teal small\b/)
+      expect(out, `${qty}`).toContain('<div class="block-papers">')
+      expect(out, `${qty}`).not.toContain('stop-alert-qty')
+    }
+  })
+
+  it('still has its side, at its edge, and the two in its label for a screen reader', () => {
+    expect(sideTile(alert(pair))).toContain('Port')
+    expect(alert(pair, { side: 'right' })).toMatch(/class="stop-alert teal small right\b/)
+    // Its house number is said first, as for the other stops.
+    expect(alert(pair)).toContain('aria-label="Apartment block, 12, 2 papers, port."')
+  })
+
+  it('is a slim strip in the banner of another stop, with the two in a small badge', () => {
+    const house: Stop = { id: 'h', type: 'nothrow', lat: -33.87, lng: 151.2, pathIdx: 0, address: '14 Elm Street' }
+    const out = html(createElement(AlertBanner, { stops: [house], ahead: 30, side: 'left', waiting: 0, blockAhead: { stop: pair, side: 'left' } }))
+    expect(out).toContain('<div class="block-strip small">')
+    expect(out).toContain('<span class="block-strip-badge">2 papers</span>')
+    expect(out).not.toContain('block-strip-count')
+    expect(out).toContain('aria-label="No throw, 14. Apartment block, 12, 2 papers, port."')
+    // With any other count it is the strip as it was.
+    const big = html(createElement(AlertBanner, { stops: [house], ahead: 30, side: 'right', waiting: 0, blockAhead: { stop: { ...pair, qty: 9 }, side: 'right' } }))
+    expect(big).toContain('<div class="block-strip right">')
+    expect(big).toContain('<span class="block-strip-count">9</span>')
+  })
+
+  it('carries a bundle drop’s Dropped button as a block of any count does, in the column it needs', () => {
+    const out = alert(pair, { bundleUp: bundle, onDropped: () => undefined })
+    expect(out).toMatch(/class="stop-alert teal small[^"]*\bwith-block\b/)
+    expect(out).toContain('<div class="block-body">')
+    expect(out).toContain('bundle-strip')
+  })
+
+  it('is laid out in a row, as the other alerts are, and keeps the sheets no further off than they do', () => {
+    expect(declared(blockCss, '.stop-alert.teal.small:not(.with-block)', 'flex-direction')).toBe('row')
+    expect(declared(blockCss, '.stop-alert.teal.small:not(.with-block)', 'padding')).toBe('0 12px')
+    expect(declared(blockCss, '.stop-alert.teal .stop-alert-sub .stop-alert-qty', 'color')).toBe('var(--teal)')
+    // Not a bundle's, carried in the block's banner in a strip of its own blue.
+    expect(blockCss).not.toMatch(/\.stop-alert\.teal \.stop-alert-qty\s*{/)
+    const portrait = media(blockCss, 'not all and (orientation: landscape) and (max-height: 600px)')
+    expect(portrait).not.toContain('.screen:has(.stop-alert.teal) ')
+    expect(media(blockCss, '(orientation: portrait) and (max-height: 720px)')).toContain('.screen:has(.stop-alert.teal:not(.small)) .bundles-summary')
+    // A banner with a slim strip is still taller than the others, so the sheets keep their room from it.
+    expect(portrait).toContain('.screen:has(.block-strip) .bundles-sheet')
+  })
+
+  it('has room in the slim strip for the title whole beside the side and the badge, from 320 px up', () => {
+    // As measured for the block's own banner: "Apartment block" is 8 em wide; a letter of "2 papers" is 0.6 em.
+    const stripCss = blockCss.slice(blockCss.indexOf('.block-strip.small {'))
+    const narrow = media(stripCss, '(max-width: 360px)')
+    for (const width of [320, 340, 360, 361, 375, 390, 414, 430]) {
+      const small = width <= 360
+      const across = (value: string | null) => px(value?.split(/\s+/)[1] ?? null)
+      const padding = across(declared(small ? media(blockCss.slice(blockCss.indexOf('.block-strip {')), '(max-width: 360px)') : blockCss, '.stop-alert.with-block', 'padding'))
+      const inside = across(declared(blockCss, '.block-strip.small', 'padding'))
+      const room = width - 2 * 12 - 2 * padding - 2 * inside
+      const gap = px(declared(blockCss, '.block-strip', 'gap'))
+      const title = 8 * px((small ? declared(narrow, '.block-strip.small .block-strip-title', 'font-size') : null) ?? declared(blockCss, '.block-strip.small .block-strip-title', 'font-size'))
+      const badgeFont = px((small ? declared(narrow, '.block-strip-badge', 'font-size') : null) ?? declared(blockCss, '.block-strip-badge', 'font-size'))
+      const badge = 8 * badgeFont * 0.6 + 2 * across(declared(blockCss, '.block-strip-badge', 'padding'))
+      // The side tile at its widest: 72 px for Starboard from 361 px up, 50 px under it.
+      const tile = width > 360 ? 72 : px(declared(blockCss, '.block-strip-side', 'width'))
+      expect(tile + gap + title + gap + badge, `${width} px`).toBeLessThanOrEqual(room)
+    }
+  })
+})
+
+describe('the button to set every apartment block to two papers', () => {
+  const road = (...stops: Stop[]): Route => ({ points: Array.from({ length: 6 }, (_, i) => ({ lat: 51 + i * 0.001, lng: 0 })), sideChanges: [{ idx: 0, side: 'both' }], stops })
+  const noop = () => undefined
+  const tab = (route: Route, onBlocksToUsual?: () => void): string =>
+    html(
+      createElement(StopsTab, {
+        route,
+        type: 'nothrow',
+        onType: noop,
+        qty: '',
+        onQty: noop,
+        note: '',
+        onNote: noop,
+        label: '',
+        onLabel: noop,
+        address: '',
+        onAddress: noop,
+        placing: false,
+        onPlacing: noop,
+        canMark: false,
+        onMarkHere: noop,
+        onAdd: () => '',
+        onPickSide: noop,
+        onEdit: noop,
+        onRemove: noop,
+        onFocus: noop,
+        onNotice: noop,
+        onBlocksToUsual,
+        onBack: noop,
+        onNext: noop,
+      }),
+    )
+  const at = (id: string, extra: Partial<Stop>): Stop => ({ id, type: 'block', lat: 51.0025, lng: 0.0003, pathIdx: 2, ...extra })
+  const button = 'Set every apartment block to 2 papers'
+
+  it('is under the list when any block has another count, or none', () => {
+    expect(tab(road(at('a', { qty: 2 }), at('b', { qty: 6 })), noop)).toContain(button)
+    expect(tab(road(at('a', { qty: 2 }), at('c', {})), noop)).toContain(button)
+  })
+
+  it('is not there when every block has two, or there is none, or nothing is given to do it', () => {
+    expect(tab(road(at('a', { qty: 2 })), noop)).not.toContain(button)
+    expect(tab(road({ id: 'b', type: 'bundle', lat: 51.0025, lng: 0.0003, pathIdx: 2, qty: 6 }), noop)).not.toContain(button)
+    expect(tab(road(at('b', { qty: 6 })))).not.toContain(button)
   })
 })

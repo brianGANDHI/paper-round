@@ -8,7 +8,7 @@ import type { Pt, Route, Stop } from './types'
  * The beep and the banner come up as soon as the driver is near a stop, as the safety warning; the words wait until they are right. A
  * no-throw house is named only once the side thrown where the driver is includes the side the house is on (see `voiceable`), so the
  * houses of the stretch after a change of side are not read out while the pill still says the other side, and are read out as the driver
- * crosses the change. A house passed before the change is dropped without being said.
+ * crosses the change. A house passed before the change is dropped without being said. An apartment block waits for its side in the same way.
  */
 
 /** Where the driver is. */
@@ -59,7 +59,8 @@ export interface VoicePlan {
 /**
  * What to say now for the alerts that have just come up and those kept back, and what to keep back. A no-throw house kept back is
  * said on the first fix where the side thrown at the driver's place includes its side, as the row it is in, and is dropped when the
- * driver has gone by it first. A stop that is not a no-throw house is always said, once. Nothing already said is said again, and a
+ * driver has gone by it first. An apartment block is kept back in the same way, and said on its own. A bundle drop and a special request
+ * are always said, once. Nothing already said is said again, and a
  * row said with "and N more" is not said again for the houses that were left out.
  */
 export function planVoice(input: VoiceInput): VoicePlan {

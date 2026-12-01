@@ -413,3 +413,85 @@ describe('settling the zoom', () => {
     expect(goal.current).toBeNull()
   })
 })
+
+describe('the zoom buttons about a point (Setup)', () => {
+  /**
+   * The same map, which also zooms about a point as Leaflet's `setZoomAround` does: to the zoom asked for, the same way (dropped while it is
+   * zooming), keeping what was at the point where it was. The point is whatever the map takes for one; here a name, so it can be told apart.
+   */
+  function around(start: number) {
+    const sim = leaflet(start)
+    const asked: { at: string; zoom: number }[] = []
+    const map: ZoomMap<string> = {
+      ...sim.map,
+      setZoomAround: (at, zoom) => {
+        asked.push({ at, zoom })
+        sim.map.setZoom(zoom)
+      },
+    }
+    const goal: ZoomGoal<string> = { current: null, about: null }
+    sim.onZoomEnd(() => settleZoom(map, goal))
+    return { ...sim, goal, asked, press: (by: 1 | -1, at?: string) => stepZoom(map, goal, by, at), zoom: () => sim.map.getZoom() }
+  }
+
+  it('zooms one step about the point given', () => {
+    const b = around(15)
+    b.press(1, 'clear middle')
+    b.wait(1000)
+    expect(b.zoom()).toBe(16)
+    expect(b.asked).toEqual([{ at: 'clear middle', zoom: 16 }])
+  })
+
+  it('adds up quick presses as the round does, each about the point, the one lost to the animation made up about it too', () => {
+    const b = around(17)
+    b.press(-1, 'clear middle')
+    b.wait(150)
+    b.press(-1, 'clear middle')
+    b.wait(1000)
+    expect(b.zoom()).toBe(15)
+    expect(b.asked.map((a) => a.at)).toEqual(['clear middle', 'clear middle', 'clear middle'])
+    expect(b.asked.map((a) => a.zoom)).toEqual([16, 15, 15])
+    expect(b.goal.current).toBeNull()
+  })
+
+  it('lands two presses made before the zoom has started two steps in, about the point', () => {
+    const b = around(15)
+    b.press(1, 'clear middle')
+    b.wait(5)
+    b.press(1, 'clear middle')
+    b.wait(1000)
+    expect(b.zoom()).toBe(17)
+    expect(b.asked).toEqual([
+      { at: 'clear middle', zoom: 16 },
+      { at: 'clear middle', zoom: 17 },
+    ])
+  })
+
+  it("with no point given, uses the map's own zoom about its middle, as the round always has", () => {
+    const b = around(17)
+    b.press(-1)
+    b.wait(150)
+    b.press(-1)
+    b.wait(1000)
+    expect(b.zoom()).toBe(15)
+    expect(b.asked).toEqual([])
+    expect(b.goal.about).toBeNull()
+  })
+
+  it('settles about the point of the last press', () => {
+    const b = around(17)
+    b.press(-1)
+    b.wait(150)
+    b.press(-1, 'clear middle')
+    b.wait(1000)
+    expect(b.zoom()).toBe(15)
+    expect(b.asked.map((a) => a.zoom)).toEqual([15, 15])
+  })
+
+  it('keeps no goal at the limit with nothing under way, and asks for nothing', () => {
+    const b = around(19)
+    b.press(1, 'clear middle')
+    expect(b.goal.current).toBeNull()
+    expect(b.asked).toEqual([])
+  })
+})

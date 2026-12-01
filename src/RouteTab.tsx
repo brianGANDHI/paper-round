@@ -40,9 +40,8 @@ interface Props {
   selectedPoint: number | null
   onDeletePoint: () => void
   gpsError: string | null
+  /** Starts drawing. Undo and Done, while drawing, are on the bar at the top of the panel (see `ToolBar`). */
   onDraw: () => void
-  onDone: () => void
-  onUndo: () => void
   onClear: () => void
   onRecord: () => void
   onStopRecord: () => void
@@ -139,26 +138,16 @@ export function RouteTab(p: Props) {
             Route by Address
           </button>
         )}
-        <div className="btn-row tools">
-          {/* While a road is being looked up, this cancels that tap instead of taking back the one before. */}
-          <button className="btn secondary" disabled={n === 0} onClick={p.onUndo}>
-            <Icon name={p.finding ? 'x' : 'undo'} size={18} />
-            {p.finding ? 'Cancel' : 'Undo'}
-          </button>
-          <button
-            className="btn secondary"
-            data-on={p.follow || undefined}
-            aria-pressed={p.follow}
-            title="Taps follow the streets. Needs internet."
-            onClick={() => p.onFollow(!p.follow)}
-          >
-            <Icon name="route" size={18} />
-            Follow roads
-          </button>
-          <button className="btn primary" onClick={p.onDone}>
-            Done
-          </button>
-        </div>
+        <button
+          className="btn secondary block"
+          data-on={p.follow || undefined}
+          aria-pressed={p.follow}
+          title="Taps follow the streets. Needs internet."
+          onClick={() => p.onFollow(!p.follow)}
+        >
+          <Icon name="route" size={18} />
+          Follow roads
+        </button>
         {p.canUturnHere && (
           <>
             <button
@@ -210,8 +199,8 @@ export function RouteTab(p: Props) {
             {p.follow
               ? 'Tap the map and the route follows the streets there (routing by OSRM, run by FOSSGIS).'
               : 'Tap the map to add points in the order you drive, or turn on Follow roads (needs internet) to have each tap follow the streets.'}{' '}
-            Change the side above to start a new stretch. Drag a point to move it, tap it to delete it, or tap a + to add a point there. To
-            change the side of a stretch you have already drawn, tap Done, then tap its line.
+            Change the side above to start a new stretch. Zoom in close and the points show: drag one to move it, tap it to delete it, or tap a +
+            to add a point there. Undo and Done are at the top. To change the side of a stretch you have already drawn, tap Done, then tap its line.
           </p>
         )}
         {searchBox}
@@ -225,6 +214,19 @@ export function RouteTab(p: Props) {
 
       {ready ? (
         <>
+          {/* What is done most comes first, where the panel at half height shows it; then the street names, the drives kept and who to write to. */}
+          <button className="btn primary block" onClick={p.onNext}>
+            Next: Choose Throw Side
+          </button>
+          <div className="btn-row">
+            <button className="btn secondary" onClick={p.onDraw}>
+              <Icon name="edit" size={18} />
+              Edit Route
+            </button>
+            <button className="btn secondary" onClick={p.onRecord}>
+              Record Again
+            </button>
+          </div>
           <div className="group">
             <div className="row">
               <span className="icon-tint" style={{ color: 'var(--green)' }}>
@@ -243,18 +245,6 @@ export function RouteTab(p: Props) {
           <StreetNames route={p.route} streets={p.streets} onStreets={p.onStreets} />
           <DriveLogPanel />
           <Contact />
-          <button className="btn primary block" onClick={p.onNext}>
-            Next: Choose Throw Side
-          </button>
-          <div className="btn-row">
-            <button className="btn secondary" onClick={p.onDraw}>
-              <Icon name="edit" size={18} />
-              Edit Route
-            </button>
-            <button className="btn secondary" onClick={p.onRecord}>
-              Record Again
-            </button>
-          </div>
           <button className="btn plain danger block" onClick={p.onClear}>
             Clear Route
           </button>

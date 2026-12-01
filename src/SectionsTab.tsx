@@ -13,6 +13,11 @@ interface Props {
   stopCounts: ReadonlyMap<string, number>
   /** The section picked in the list. */
   focus: string | null
+  /**
+   * Whether the list can be seen and is at rest. A section picked while it isn't (the panel is down to its step names, or still coming down from
+   * full height) is brought into view when it is.
+   */
+  shown?: boolean
   /** Whether a tap on the route starts a new section. */
   adding: boolean
   onAdding: (on: boolean) => void
@@ -30,11 +35,11 @@ const stops = (n: number) => `${n} ${n === 1 ? 'stop' : 'stops'}`
  * Names for parts of the route, such as a street or an estate, so that a round can be started from any of them. They are
  * separate from the stretches on the Throw Side tab: they can start and end anywhere, and say nothing about which side is thrown.
  */
-export function SectionsTab({ route, resolved, stopCounts, focus, adding, onAdding, onFocus, onNameStart, onRename, onDelete, onBack }: Props) {
-  // A section picked on the map comes into view in the list.
+export function SectionsTab({ route, resolved, stopCounts, focus, shown = true, adding, onAdding, onFocus, onNameStart, onRename, onDelete, onBack }: Props) {
+  // A section picked on the map comes into view in the list, once the list can be seen.
   useEffect(() => {
-    if (focus) document.getElementById(`named-${focus}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  }, [focus])
+    if (focus && shown) document.getElementById(`named-${focus}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [focus, shown])
 
   if (route.points.length < 2) {
     return (

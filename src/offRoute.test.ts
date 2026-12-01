@@ -7,7 +7,6 @@ import {
   BIG_LEAP_M,
   BLIND_GAP_MS,
   BLIND_MPS,
-  CARRY_ON_SECONDS,
   carryOnHere,
   guideToLeft,
   LEAP_M,
@@ -24,6 +23,7 @@ import {
   restartWatch,
   RETURN_GIVE_UP_M,
   RUN_GAP_SECONDS,
+  shakyAt,
   startOffRoute,
   startOffWatch,
   stepOffRoute,
@@ -80,6 +80,8 @@ const ON = state('on', { left: LEFT })
 const OFF = state('off', { left: LEFT, remindedAt: 10_000 })
 const RETURNING = state('returning', { left: LEFT })
 const REJOINED = state('rejoined', { left: LEFT, rejoin: REJOIN })
+/** The same, just after a dark spell or a poor fix (see `shakyAt`): the question may be a false one, and the banner says so, but it waits all the same. */
+const SHAKY = state('rejoined', { left: LEFT, rejoin: { ...REJOIN, shaky: true } })
 const PHASES: [string, OffState][] = [
   ['on', ON],
   ['off', OFF],
@@ -112,7 +114,7 @@ function deepFreeze<T>(o: T): T {
 
 describe('the numbers it goes by', () => {
   it('are the agreed ones', () => {
-    expect([OFF_ROUTE_M, ON_ROUTE_M, OFF_MAX_ACCURACY_M, OFF_FIXES, OFF_SECONDS, BACK_FIXES, REMIND_SECONDS, REJOIN_NEAR_M, CARRY_ON_SECONDS]).toEqual([50, 40, 40, 3, 4, 2, 30, 150, 60])
+    expect([OFF_ROUTE_M, ON_ROUTE_M, OFF_MAX_ACCURACY_M, OFF_FIXES, OFF_SECONDS, BACK_FIXES, REMIND_SECONDS, REJOIN_NEAR_M]).toEqual([50, 40, 40, 3, 4, 2, 30, 150])
   })
 
   it('include the ones for telling a street crossed from the route rejoined, and a jump from driving', () => {
@@ -349,7 +351,8 @@ describe('going off the route', () => {
   it('goes off with the place where the route was left kept, and the reminders starting now', () => {
     const r = play(ON, [onRoute(300, 0, { furthest: 310 }), onRoute(320, 1000, { furthest: 330, at: spot([1, 320]) }), offBy(80, 2000), offBy(80, 4000), offBy(80, 6000)])
     expect(r.events).toEqual([null, null, null, null, 'went-off'])
-    expect(r.state).toEqual(blank({ phase: 'off', left: { along: 320, furthest: 330, at: spot([1, 320]) }, remindedAt: 6000, remindedFrom: HERE }))
+    // (The tracker still had a place on the route for the phone: see 'off by a drift of the GPS'.)
+    expect(r.state).toEqual(blank({ phase: 'off', left: { along: 320, furthest: 330, at: spot([1, 320]) }, remindedAt: 6000, remindedFrom: HERE, tracked: 0 }))
   })
 
   it('keeps the place it was left at through fixes between 40 and 50 metres out on the way off', () => {
@@ -727,7 +730,7 @@ describe('coming back somewhere else', () => {
   it('goes off again for far fixes that go on, like going off from the route: three in a row, and four seconds', () => {
     const r = play(REJOINED, [farFix(103_000), farFix(104_000), farFix(105_000), farFix(106_000), farFix(107_000)])
     expect(r.events).toEqual([null, null, null, null, 'went-off'])
-    expect(r.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 107_000, remindedFrom: HERE }))
+    expect(r.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 107_000, remindedFrom: HERE, tracked: 0 }))
     expect(play(REJOINED, [farFix(103_000), farFix(105_000), farFix(107_000)]).said).toEqual(['went-off'])
   })
 
@@ -765,89 +768,98 @@ describe('coming back somewhere else', () => {
     expect(strayed((t) => offBy(80, t, { accuracy: 40 }))).toEqual([])
   })
 
-  it('carries on by itself after 60 seconds on the new part of the route', () => {
-    expect(stepOffRoute(REJOINED, onRoute(1650, 100_000 + 59_999)).event).toBeNull()
-    const r = stepOffRoute(REJOINED, onRoute(1650, 100_000 + 60_000, { furthest: 1655, at: spot([300, 1650]) }))
-    expect(r.event).toBe('carried-on')
-    expect(r.state).toEqual(blank({ left: { along: 1650, furthest: 1655, at: spot([300, 1650]) }, followedAt: 160_000 }))
+  it('never carries on by itself after a shaky rejoining, however long the driver goes on: it waits for a tap, as after a real wrong turn', () => {
+    // Ten minutes on along the new part, at 10 m/s, with good fixes: well past a minute, and 6 km on. (Before, it carried on from here after a minute.)
+    const r = play(SHAKY, run(600, 101_000, (t, i) => onRoute(1400 + 10 * i, t, { furthest: 1400 + 10 * i, at: spot([300, 1400 + 10 * i]) })))
+    expect(r.said.filter((e) => e !== 'remind')).toEqual([])
+    expect(r.state).toMatchObject({ phase: 'rejoined', left: LEFT, rejoin: { ...REJOIN, shaky: true } })
+    // The driver's tap still carries on from where they are.
+    const tapped = carryOnHere(r.state, onRoute(7400, 701_000, { furthest: 7400, at: spot([300, 7400]) }))
+    expect(tapped).toEqual(blank({ left: { along: 7400, furthest: 7400, at: spot([300, 7400]) } }))
+    // And it still goes when they come back where they left.
+    expect(play(r.state, [onRoute(520, 800_000)]).said).toEqual(['back'])
   })
 
-  it('carries on with the next fix after the 60 seconds that is on the route, and not one 40 to 50 metres out', () => {
-    const r = play(REJOINED, [fix({ gap: 45, along: 1700, furthest: 1700, time: 200_000 }), onRoute(1710, 201_000)])
-    expect(r.events).toEqual([null, 'carried-on'])
-    expect(r.state.left?.along).toBe(1710)
-    // Where it carries on from is a place on the route, and never one that is 45 metres out.
-    expect(r.state.left?.at).toBe(HERE)
-    expect(stepOffRoute(REJOINED, fix({ gap: 41, along: 1700, furthest: 1700, time: 200_000 })).event).toBeNull()
-    expect(stepOffRoute(REJOINED, fix({ gap: 40, along: 1700, furthest: 1700, time: 200_000 })).event).toBe('carried-on')
-  })
-
-  it('does not carry on from a fix at a place the tracker is doubting', () => {
-    expect(stepOffRoute(REJOINED, onRoute(1700, 200_000, { doubt: true })).event).toBeNull()
-  })
-
-  it('does not carry on a phone that is standing still, however long, but when it is on its way again', () => {
-    for (const speed of [0, 1.4]) {
-      const r = play(REJOINED, run(100, 160_000, (t, i) => onRoute(1650, t, { speed, at: spot([0, 1650 + (i % 3)]) })))
-      expect(r.said, `speed ${speed}`).toEqual([])
-      expect(r.state).toBe(REJOINED)
+  it('does not carry on after a shaky rejoining from any one fix after the minute, on the route or not, moving or not, with a time or not', () => {
+    const after = [
+      onRoute(1650, 160_000, { furthest: 1655, at: spot([300, 1650]) }),
+      onRoute(1650, 160_000, { speed: null }),
+      onRoute(1650, 500_000, { speed: 1.5 }),
+      fix({ gap: 40, along: 1700, furthest: 1700, time: 200_000 }),
+      fix({ gap: 45, along: 1700, furthest: 1700, time: 200_000 }),
+      onRoute(1700, 200_000, { doubt: true }),
+      offBy(300, 170_000, { speed: 0, lost: true }),
+      onRoute(1700, 200_000, { accuracy: 45 }),
+      onRoute(1700, null),
+      onRoute(1700, NaN),
+    ]
+    for (const f of after) {
+      const r = stepOffRoute(SHAKY, f)
+      expect(r.state.phase, JSON.stringify(f)).toBe('rejoined')
+      expect(r.state.left, JSON.stringify(f)).toBe(LEFT)
+      expect([null, 'remind'], JSON.stringify(f)).toContain(r.event)
     }
-    const r = play(REJOINED, [onRoute(1650, 160_000, { speed: 0 }), onRoute(1650, 500_000, { speed: 1.5 })])
-    expect(r.events).toEqual([null, 'carried-on'])
-    // A speed that is not said is a phone going somewhere, as everywhere else.
-    expect(stepOffRoute(REJOINED, onRoute(1650, 160_000, { speed: null })).event).toBe('carried-on')
+    // Nor from a run of them, standing or slow.
+    for (const speed of [0, 1.4, 10]) expect(play(SHAKY, run(200, 160_000, (t, i) => onRoute(1650 + (speed > 2 ? 10 * i : i % 3), t, { speed }))).state.phase, `speed ${speed}`).toBe('rejoined')
   })
 
-  it('does not extend the 60 seconds for fixes that are not near', () => {
-    const r = play(REJOINED, [offBy(45, 120_000), offBy(45, 140_000), offBy(45, 159_000), onRoute(1700, 160_000)])
-    expect(r.events).toEqual([null, null, null, 'carried-on'])
-    // Slow ones, too: a driver who stopped is still on the clock.
-    const slow = play(REJOINED, [offBy(80, 130_000, { speed: 0 }), onRoute(1700, 160_000)])
-    expect(slow.events).toEqual([null, 'carried-on'])
+  it('keeps the place left as shaky through going off again from a shaky wait: coming back somewhere else asks again, shaky, and waits', () => {
+    // Five minutes into the wait, long after the dark spell, the driver leaves the route onto another street (the tracker loses the phone, so it is
+    // no drift of the GPS): off again, with the same place left, kept as shaky.
+    const lostFar = (t: number) => farFix(t, { lost: true })
+    const away = [lostFar(400_000), lostFar(402_000), lostFar(404_000), ...run(4, 405_000, lostFar)]
+    const off = play(SHAKY, away)
+    expect(off.said).toEqual(['went-off'])
+    expect(off.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 404_000, remindedFrom: HERE, fromShaky: true }))
+    // Back onto the route somewhere else on fixes that are not shaky themselves: asked again, shaky, so the banner says why it may be a false question.
+    // (Before, it was asked as if after a real wrong turn.)
+    const backOn = run(14, 420_000, (t, i) => driving(2000 + 11 * i, t))
+    const again = play(off.state, backOn)
+    expect(again.said).toEqual(['rejoined-elsewhere'])
+    expect(again.state).toMatchObject({ phase: 'rejoined', left: LEFT, rejoin: { along: 2000 + 11 * 11, time: 431_000, shaky: true } })
+    expect(again.state).not.toHaveProperty('fromShaky')
+    // It waits there in turn, five minutes on, reminding the driver where they left the route, and never carries on by itself.
+    const on = play(again.state, run(300, 434_000, (t, i) => driving(2143 + 10 * i, t)))
+    expect(on.said.filter((e) => e !== 'remind')).toEqual([])
+    expect(on.state).toMatchObject({ phase: 'rejoined', left: LEFT, rejoin: { shaky: true } })
+    // Back where it was left instead: on the route, with nothing of it kept.
+    const home = play(off.state, [driving(520, 420_000), driving(530, 421_000)])
+    expect(home.said).toEqual(['back'])
+    expect(home.state).toEqual(blank({ left: place(driving(530, 421_000)), followedAt: 421_000 }))
+    // Off again while being taken back from a shaky question, too.
+    const fromReturning = play(takeMeBack(SHAKY), away)
+    expect(fromReturning.state).toMatchObject({ phase: 'off', left: LEFT, fromShaky: true })
+    expect(play(fromReturning.state, backOn).state.rejoin?.shaky).toBe(true)
+    // After a question that was not shaky, going off again and coming back somewhere else is asked as before: not shaky.
+    for (const from of [REJOINED, takeMeBack(REJOINED)]) {
+      const plain = play(from, away)
+      expect(plain.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 404_000, remindedFrom: HERE }))
+      expect(play(plain.state, backOn).state.rejoin).not.toHaveProperty('shaky')
+    }
   })
 
-  it('waits for a fix with a place on the route to carry on from, not a lost one', () => {
-    const r = play(REJOINED, [offBy(300, 170_000, { speed: 0, lost: true }), onRoute(1700, 171_000)])
-    expect(r.events).toEqual([null, 'carried-on'])
-    expect(stepOffRoute(REJOINED, onRoute(NaN, 170_000, { gap: 45 })).event).toBeNull()
-    expect(stepOffRoute(REJOINED, onRoute(NaN, 170_000, { gap: 45 })).state).toBe(REJOINED)
-  })
-
-  it('does not carry on from a fix that says too little', () => {
-    const r = stepOffRoute(REJOINED, onRoute(1700, 200_000, { accuracy: 45 }))
-    expect(r.state).toBe(REJOINED)
-    expect(r.event).toBeNull()
-  })
-
-  it('never carries on by itself while no fix has a time to go by', () => {
-    expect(stepOffRoute(REJOINED, onRoute(1700, null)).event).toBeNull()
-    expect(stepOffRoute(REJOINED, onRoute(1700, NaN)).event).toBeNull()
-    const noTime = state('rejoined', { left: LEFT, rejoin: { ...REJOIN, time: null } })
-    expect(play(noTime, run(100, 0, () => onRoute(1700, null))).said).toEqual([])
-  })
-
-  it('starts the 60 seconds at the first fix that has a time, when the rejoining had none', () => {
+  it('starts the clock of the reminders at the first fix that has a time, when the rejoining had none', () => {
     const noTime = state('rejoined', { left: LEFT, rejoin: { ...REJOIN, time: null } })
     const first = stepOffRoute(noTime, onRoute(1700, 500_000))
     expect(first.event).toBeNull()
     expect(first.state.rejoin).toEqual({ ...REJOIN, time: 500_000 })
-    expect(stepOffRoute(first.state, onRoute(1750, 559_999)).event).toBeNull()
-    expect(stepOffRoute(first.state, onRoute(1750, 560_000)).event).toBe('carried-on')
-    // Many fixes after it, with real times: it carries on, rather than waiting for ever.
-    const r = play(noTime, run(200, 1000, (t, i) => onRoute(1700 + i, t)))
-    expect(r.events.indexOf('carried-on')).toBe(60)
-    // A fix with no time before it starts nothing.
+    expect(stepOffRoute(first.state, onRoute(1750, 529_999)).event).toBeNull()
+    expect(stepOffRoute(first.state, onRoute(1750, 530_000)).event).toBe('remind')
+    // Many fixes after it, with real times: the first reminder comes 30 s after the first of them.
+    expect(play(noTime, run(200, 1000, (t, i) => onRoute(1700 + i, t))).events.indexOf('remind')).toBe(30)
+    // A fix with no time before it starts nothing, and none with no time at all is reminded.
     expect(stepOffRoute(noTime, onRoute(1700, null)).state).toBe(noTime)
+    expect(play(noTime, run(100, 0, () => onRoute(1700, null))).said).toEqual([])
   })
 
-  it('counts the 60 seconds from an earlier time when the clock goes backwards, rather than waiting for it to come round again', () => {
-    const early = stepOffRoute(REJOINED, onRoute(1700, 40_000))
+  it('counts the clock of the reminders from an earlier time when the clock goes backwards, rather than waiting for it to come round again', () => {
+    const early = stepOffRoute(SHAKY, onRoute(1700, 40_000))
     expect(early.event).toBeNull()
     expect(early.state.rejoin?.time).toBe(40_000)
-    expect(stepOffRoute(early.state, onRoute(1700, 99_999)).event).toBeNull()
-    expect(stepOffRoute(early.state, onRoute(1700, 100_000)).event).toBe('carried-on')
+    expect(stepOffRoute(early.state, onRoute(1700, 69_999)).event).toBeNull()
+    expect(stepOffRoute(early.state, onRoute(1700, 70_000)).event).toBe('remind')
     // Fixes that are far count too.
-    const far = stepOffRoute(REJOINED, farFix(40_000))
+    const far = stepOffRoute(SHAKY, farFix(40_000))
     expect(far.state.rejoin?.time).toBe(40_000)
   })
 
@@ -861,24 +873,102 @@ describe('coming back somewhere else', () => {
 
   it('is on the route again for a driver who comes back to where it was left, even late', () => {
     expect(stepOffRoute(REJOINED, onRoute(500, 100_000 + 50_000)).event).toBe('back')
-    // Back beats carrying on, since the place left is where they are going.
+    // However late, since the place left is where they are going.
     expect(stepOffRoute(REJOINED, onRoute(500, 100_000 + 70_000)).event).toBe('back')
+    expect(stepOffRoute(SHAKY, onRoute(500, 100_000 + 600_000)).event).toBe('back')
   })
 
   it('can be told nothing of the rejoining and still not carry on', () => {
     const noRejoin = state('rejoined', { left: LEFT })
     expect(stepOffRoute(noRejoin, onRoute(1700, 999_999_999)).event).toBeNull()
   })
+
+  it('never carries on by itself after a real wrong turn, however long the driver goes on: it keeps the place left until they say', () => {
+    // Ten minutes on along the new part, at 10 m/s, with good fixes. (Before, it carried on from here after a minute.)
+    const r = play(REJOINED, run(600, 101_000, (t, i) => onRoute(1400 + 10 * i, t, { furthest: 1400 + 10 * i, at: spot([300, 1400 + 10 * i]) })))
+    expect(r.said.filter((e) => e !== 'remind')).toEqual([])
+    expect(r.state).toMatchObject({ phase: 'rejoined', left: LEFT, rejoin: REJOIN })
+    // A dark spell or a poor fix while it waits does not make it shaky: that goes by when the rejoining was told.
+    expect(stepOffRoute(REJOINED, onRoute(1700, 200_000, { shaky: true })).state.rejoin).toBe(REJOIN)
+    // It still goes when they come back where they left, or stray.
+    expect(play(r.state, [onRoute(520, 800_000)]).said).toEqual(['back'])
+  })
+
+  it('reminds where the route was left every 30 seconds while it waits, three times, then every 3 minutes, as long as the driver is going somewhere on the route', () => {
+    const r = play(REJOINED, run(700, 101_000, (t, i) => onRoute(1400 + 10 * i, t, { at: spot([300, 1400 + 10 * i]) })))
+    expect(r.said).toEqual(Array(6).fill('remind'))
+    // From when they came back onto the route, at 100 s, and then every 30 s; after three, every 180 s.
+    const at = r.events.flatMap((e, i) => (e === 'remind' ? [101 + i] : []))
+    expect(at).toEqual([130, 160, 190, 370, 550, 730])
+    expect(r.state.reminded).toBe(6)
+    // Not one standing still, nor while the fixes are off the route or the tracker is doubting where they are.
+    expect(play(REJOINED, run(200, 101_000, (t) => onRoute(1450, t, { speed: 0 }))).said).toEqual([])
+    expect(play(REJOINED, run(200, 101_000, (t) => offBy(45, t))).said).toEqual([])
+    expect(play(REJOINED, run(200, 101_000, (t) => onRoute(1450, t, { doubt: true }))).said).toEqual([])
+    // After a shaky rejoining the same, as it waits all the same. (Before, it said nothing, and carried on from here after a minute.)
+    const shaky = play(SHAKY, run(700, 101_000, (t, i) => onRoute(1400 + 10 * i, t, { at: spot([300, 1400 + 10 * i]) })))
+    expect(shaky.events.flatMap((e, i) => (e === 'remind' ? [101 + i] : []))).toEqual([130, 160, 190, 370, 550, 730])
+  })
+
+  it('does not remind a driver who has come 50 metres or more nearer the place left, along the route, than where they came back', () => {
+    // Back along the route towards it, from 1,400 m to 1,250 m and on: nearer all the time.
+    expect(play(REJOINED, run(60, 101_000, (t, i) => onRoute(1400 - 3 * i, t))).said).toEqual([])
+    // 49 m nearer is no nearer.
+    expect(play(REJOINED, run(40, 101_000, (t) => onRoute(1351, t, { speed: 5 }))).said).toEqual(['remind'])
+  })
+
+  it('takes coming back further on as shaky after being off only as far as the tracker followed, a drift of the GPS beside the street, and still waits', () => {
+    // Off the route by 65 m on fixes that claim 15 m, while the tracker keeps a place on the route for the phone all along, but for a fix or three.
+    const drift = (lostAt: number[]) => [
+      ...run(20, 1000, (t, i) => offBy(65, t, { accuracy: 15, along: 520 + 13 * i, furthest: 520 + 13 * i, lost: lostAt.includes(i), at: spot([65, 520 + 13 * i]) })),
+      ...run(12, 21_000, (t, i) => driving(800 + 13 * i, t, { accuracy: 15 })),
+    ]
+    const followed = play(ON, drift([5, 6, 7]))
+    expect(followed.said).toEqual(['went-off', 'rejoined-elsewhere'])
+    expect(followed.state.rejoin?.shaky).toBe(true)
+    // It waits for the driver all the same: two minutes on up the street, it is still asking. (Before, it carried on from here after a minute.)
+    const on = play(followed.state, run(120, 33_000, (t, i) => driving(956 + 13 * i, t, { accuracy: 15 })))
+    expect(on.said.filter((e) => e !== 'remind')).toEqual([])
+    expect(on.state).toMatchObject({ phase: 'rejoined', left: followed.state.left, rejoin: { shaky: true } })
+    // Lost for four fixes in a row: the phone was further from the route than the tracker reaches, as on another street. A real wrong turn.
+    const lost = play(ON, drift([5, 6, 7, 8]))
+    expect(lost.said).toEqual(['went-off', 'rejoined-elsewhere'])
+    expect(lost.state.rejoin).not.toHaveProperty('shaky')
+    // A doubted place is no place either.
+    expect(play(ON, drift([])).state.rejoin?.shaky).toBe(true)
+    const doubted = play(ON, [...drift([]).slice(0, 5), ...run(4, 6000, (t) => offBy(65, t, { accuracy: 15, doubt: true })), ...drift([]).slice(9)])
+    expect(doubted.said).toEqual(['went-off', 'rejoined-elsewhere'])
+    expect(doubted.state.rejoin).not.toHaveProperty('shaky')
+  })
+
+  it('keeps a rejoining told not long after a dark spell or a run of poor fixes as shaky, and one that is not as not', () => {
+    const offThen = state('off', { left: LEFT, near: 1, nearFrom: spot([300, 1300]), remindedAt: 90_000 })
+    const shaky = stepOffRoute(offThen, onRoute(1430, 100_000, { at: spot([300, 1430]), shaky: true }))
+    expect(shaky.event).toBe('rejoined-elsewhere')
+    expect(shaky.state.rejoin).toEqual({ along: 1430, furthest: 1430, at: spot([300, 1430]), time: 100_000, shaky: true })
+    const real = stepOffRoute(offThen, onRoute(1430, 100_000, { at: spot([300, 1430]) }))
+    expect(real.state.rejoin).toEqual({ along: 1430, furthest: 1430, at: spot([300, 1430]), time: 100_000 })
+    expect(real.state.rejoin).not.toHaveProperty('shaky')
+    // A jump along the route held back, too.
+    const held = play(ON, run(14, 1000, (t, i) => onRoute(1500 + 11 * i, t, { at: spot([100, 520 + 11 * i]), shaky: true })))
+    expect(held.said).toEqual(['rejoined-elsewhere'])
+    expect(held.state.rejoin?.shaky).toBe(true)
+  })
 })
 
 describe('being taken back', () => {
   const farFix = (t: number, over: Partial<RouteFix> = {}) => offBy(80, t, { at: spot([80, t / 100]), ...over })
 
-  it('is quiet while the driver is on the new part of the route and no further from the place left than they have been', () => {
-    // Where the driver is 900 metres from the place left, driving round and round.
+  it('reminds where the place left is every 30 seconds while the driver is on the new part of the route and gets no nearer to it, three times, then every 3 minutes', () => {
+    // Where the driver is 900 metres from the place left, driving round and round. (Before, it said nothing.) The time counts from the first fix
+    // that got them no nearer, at 1 s.
     const r = play(RETURNING, run(500, 0, (t, i) => onRoute(1400 + (i % 40), t)))
-    expect(r.said).toEqual([])
+    expect(r.events.flatMap((e, i) => (e === 'remind' ? [i] : []))).toEqual([31, 61, 91, 271, 451])
     expect(r.state.phase).toBe('returning')
+    // Not a phone standing still, however long.
+    expect(play(RETURNING, run(200, 0, (t) => onRoute(1400, t, { speed: 0 }))).said).toEqual([])
+    // Nor while the fixes are not on the route.
+    expect(play(RETURNING, [onRoute(1400, 0), ...run(200, 1000, (t) => offBy(45, t))]).said).toEqual([])
   })
 
   it('is quiet while the driver is getting nearer to the place left, however far they started', () => {
@@ -894,42 +984,43 @@ describe('being taken back', () => {
     const first = stepOffRoute(RETURNING, onRoute(1400, 1000, { furthest: 1401, at: spot([3, 1400]) }))
     expect(first.event).toBeNull()
     expect(first.state).toEqual(blank({ phase: 'returning', left: LEFT, rejoin: { along: 1400, furthest: 1401, at: spot([3, 1400]), time: 1000 } }))
-    // Nearer: noted again. No nearer, or further: left as it is.
+    // Nearer: noted again. No nearer, or further: left as it is (the time for a reminder starts there).
     const nearer = stepOffRoute(first.state, onRoute(1300, 2000))
     expect(nearer.state.rejoin).toMatchObject({ along: 1300, time: 2000 })
-    expect(stepOffRoute(nearer.state, onRoute(1300, 3000)).state).toBe(nearer.state)
-    expect(stepOffRoute(nearer.state, onRoute(1350, 3000)).state).toBe(nearer.state)
+    expect(stepOffRoute(nearer.state, onRoute(1300, 3000)).state.rejoin).toBe(nearer.state.rejoin)
+    expect(stepOffRoute(nearer.state, onRoute(1350, 3000)).state.rejoin).toBe(nearer.state.rejoin)
     // Nearer from the other side of the place left, too.
     expect(stepOffRoute(first.state, onRoute(-300, 2000)).state.rejoin?.along).toBe(-300)
   })
 
-  it('carries on from where the driver is when they have gone on along the route 500 metres further from the place left than they got', () => {
+  it('asks again, as on coming back somewhere else, when they have gone on along the route 500 metres further from the place left than they got', () => {
     const at = (along: number, from: OffState = RETURNING) => play(from, [onRoute(1400, 1000), onRoute(along, 2000, { furthest: along + 1, at: spot([0, along]) })])
     // Where they got to is 900 metres from the place left.
     expect(at(1899).said).toEqual([])
     const r = at(1900)
-    expect(r.said).toEqual(['carried-on'])
-    expect(r.state).toEqual(blank({ left: { along: 1900, furthest: 1901, at: spot([0, 1900]) }, followedAt: 2000 }))
+    expect(r.said).toEqual(['rejoined-elsewhere'])
+    // (Before, it carried on from there by itself.)
+    expect(r.state).toEqual(blank({ phase: 'rejoined', left: LEFT, rejoin: { along: 1900, furthest: 1901, at: spot([0, 1900]), time: 2000 } }))
     // On the early side of it as well.
     expect(at(-401).said).toEqual([])
-    expect(play(RETURNING, [onRoute(100, 1000), onRoute(-400, 2000)]).said).toEqual(['carried-on'])
+    expect(play(RETURNING, [onRoute(100, 1000), onRoute(-400, 2000)]).said).toEqual(['rejoined-elsewhere'])
     // It counts from the nearest they got, not from where they began.
     const nearer = play(RETURNING, [onRoute(1400, 1000), onRoute(1100, 2000), onRoute(1599, 3000)])
     expect(nearer.said).toEqual([])
-    expect(play(RETURNING, [onRoute(1400, 1000), onRoute(1100, 2000), onRoute(1600, 3000)]).said).toEqual(['carried-on'])
+    expect(play(RETURNING, [onRoute(1400, 1000), onRoute(1100, 2000), onRoute(1600, 3000)]).said).toEqual(['rejoined-elsewhere'])
   })
 
   it('counts from the nearest they got on the early side of the place left, too', () => {
     // 400 metres short of it at nearest; 450 is not 500 further.
     expect(play(RETURNING, [onRoute(100, 1000), onRoute(50, 2000)]).said).toEqual([])
-    expect(play(RETURNING, [onRoute(100, 1000), onRoute(-400, 2000)]).said).toEqual(['carried-on'])
-    expect(play(RETURNING, [onRoute(100, 1000), onRoute(1400, 2000)]).said).toEqual(['carried-on'])
+    expect(play(RETURNING, [onRoute(100, 1000), onRoute(-400, 2000)]).said).toEqual(['rejoined-elsewhere'])
+    expect(play(RETURNING, [onRoute(100, 1000), onRoute(1400, 2000)]).said).toEqual(['rejoined-elsewhere'])
   })
 
   it('keeps how near they got through fixes that are not near the route', () => {
     for (const between of [offBy(45, 1500), onRoute(1500, 1500, { lost: true }), offBy(80, 1500, { speed: 0 }), onRoute(1500, 1500, { doubt: true })]) {
       expect(play(RETURNING, [onRoute(1400, 1000), between, onRoute(1899, 2000)]).said, JSON.stringify(between)).toEqual([])
-      expect(play(RETURNING, [onRoute(1400, 1000), between, onRoute(1900, 2000)]).said, JSON.stringify(between)).toEqual(['carried-on'])
+      expect(play(RETURNING, [onRoute(1400, 1000), between, onRoute(1900, 2000)]).said, JSON.stringify(between)).toEqual(['rejoined-elsewhere'])
     }
   })
 
@@ -937,11 +1028,35 @@ describe('being taken back', () => {
     const back = takeMeBack(REJOINED)
     expect(back.rejoin).toEqual(REJOIN)
     expect(stepOffRoute(back, onRoute(1899, 150_000)).event).toBeNull()
-    expect(stepOffRoute(back, onRoute(1900, 150_000)).event).toBe('carried-on')
+    expect(stepOffRoute(back, onRoute(1900, 150_000)).event).toBe('rejoined-elsewhere')
   })
 
-  it('carries on whatever the time, since it is about the ground', () => {
-    expect(play(RETURNING, [onRoute(1400, null), onRoute(1900, null)]).said).toEqual(['carried-on'])
+  it('asks again whatever the time, since it is about the ground', () => {
+    expect(play(RETURNING, [onRoute(1400, null), onRoute(1900, null)]).said).toEqual(['rejoined-elsewhere'])
+  })
+
+  it('asks again after a shaky rejoining too, kept shaky as the place left is the same one, and waits: it never carries on from there by itself', () => {
+    const shaky = takeMeBack(SHAKY)
+    expect(shaky.rejoin?.shaky).toBe(true)
+    const r = play(shaky, [onRoute(1899, 150_000), onRoute(1900, 151_000, { furthest: 1901, at: spot([0, 1900]) })])
+    // (Before, it carried on from here by itself.)
+    expect(r.said).toEqual(['rejoined-elsewhere'])
+    expect(r.state).toEqual(blank({ phase: 'rejoined', left: LEFT, rejoin: { along: 1900, furthest: 1901, at: spot([0, 1900]), time: 151_000, shaky: true } }))
+    // Being nearer keeps it shaky.
+    const nearer = stepOffRoute(shaky, onRoute(1300, 150_000))
+    expect(nearer.state.rejoin).toMatchObject({ along: 1300, shaky: true })
+    const again = stepOffRoute(nearer.state, onRoute(1800, 151_000))
+    expect(again.event).toBe('rejoined-elsewhere')
+    expect(again.state.rejoin).toMatchObject({ along: 1800, shaky: true })
+    // It waits there in turn, five minutes on along the route, reminding the driver where they left it.
+    const on = play(r.state, run(300, 152_000, (t, i) => onRoute(1900 + 10 * i, t, { at: spot([0, 1900 + 10 * i]) })))
+    expect(on.events.flatMap((e, i) => (e === 'remind' ? [152 + i] : []))).toEqual([181, 211, 241, 421])
+    expect(on.state).toMatchObject({ phase: 'rejoined', left: LEFT })
+    // A dark spell or poor fixes on the way, after a rejoining that was not shaky, do not make the question asked again shaky: the driver was asked, and
+    // chose to go back.
+    const plain = play(RETURNING, [onRoute(1400, 1000), onRoute(1900, 2000, { shaky: true })])
+    expect(plain.said).toEqual(['rejoined-elsewhere'])
+    expect(plain.state.rejoin).not.toHaveProperty('shaky')
   })
 
   it('is back after two near fixes in a row close to the place left', () => {
@@ -980,7 +1095,7 @@ describe('being taken back', () => {
   it('is off again for far fixes that go on, and then reminds', () => {
     const r = play(RETURNING, [farFix(5000), farFix(6000), farFix(7000), farFix(8000), farFix(9000)])
     expect(r.events).toEqual([null, null, null, null, 'went-off'])
-    expect(r.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 9000, remindedFrom: spot([80, 90]) }))
+    expect(r.state).toEqual(blank({ phase: 'off', left: LEFT, remindedAt: 9000, remindedFrom: spot([80, 90]), tracked: 0 }))
     expect(stepOffRoute(r.state, farFix(35_000)).event).toBeNull()
     expect(stepOffRoute(r.state, farFix(39_000)).event).toBe('remind')
   })
@@ -1118,7 +1233,7 @@ describe('what the screen keeps beside the machine', () => {
     })
 
     it('is, once more than 10 seconds have gone without a fix to go by: no fixes at all, as with Safari in the background', () => {
-      expect(after(0, 10_001)).toEqual({ goodAt: 10_001, blind: true, arrived: false })
+      expect(after(0, 10_001)).toEqual({ goodAt: 10_001, blind: true, arrived: false, darkAt: 10_001 })
       // And stays so, whatever comes after, until the machine follows the route from a new place.
       expect(after(0, 10_001, 11_001, 12_001).blind).toBe(true)
     })
@@ -1126,12 +1241,12 @@ describe('what the screen keeps beside the machine', () => {
     it('is, when the fixes in between are too poor to go by (worse than 40 m): to the machine they are none', () => {
       let w = after(0)
       for (let t = 1000; t <= 20_000; t += 1000) w = watchFix(w, raw(t, 41))
-      expect(w).toEqual(after(0))
+      expect(w).toEqual({ ...after(0), poorAt: 20_000, poorTimes: [18_000, 19_000, 20_000] })
       expect(watchFix(w, raw(21_000)).blind).toBe(true)
       // A fix of 40 m is one to go by.
       let fair = after(0)
       for (let t = 1000; t <= 21_000; t += 1000) fair = watchFix(fair, raw(t, 40))
-      expect(fair).toEqual({ goodAt: 21_000, blind: false, arrived: false })
+      expect(fair).toEqual({ goodAt: 21_000, blind: false, arrived: false, poorAt: 21_000, poorTimes: [19_000, 20_000, 21_000] })
     })
 
     it('goes by nothing from a fix with no time, or with an accuracy that is not a real one', () => {
@@ -1233,6 +1348,67 @@ describe('what the screen keeps beside the machine', () => {
   it('starts again on the way, with nothing followed, for a round started, skipped to or carried on from somewhere, and keeps when the last fix came', () => {
     expect(restartWatch({ goodAt: 30_000, blind: true, arrived: true })).toEqual({ goodAt: 30_000, blind: false, arrived: false })
     expect(restartWatch(startOffWatch)).toEqual(startOffWatch)
+    // And when the last dark spell and poor fix were, which are the phone's.
+    expect(restartWatch({ goodAt: 30_000, blind: true, arrived: true, darkAt: 20_000, poorAt: 25_000 })).toEqual({ goodAt: 30_000, blind: false, arrived: false, darkAt: 20_000, poorAt: 25_000 })
+  })
+
+  describe('a rejoining that may be the tracker\'s mistake', () => {
+    /** Fixes of `accuracy` at each of these times, after the watch `w`. */
+    const poorAt = (w: OffWatch, accuracy: number, ...times: number[]) => times.reduce<OffWatch>((x, t) => watchFix(x, raw(t, accuracy)), w)
+
+    it('notes when the phone came back from a dark spell, and when a run of fixes worse than 25 m ended, whatever the fixes were', () => {
+      expect(after(0, 10_000, 30_001, 31_001)).toMatchObject({ darkAt: 30_001 })
+      expect(after(0, 10_000, 20_000)).not.toHaveProperty('darkAt')
+      // Three fixes worse than 25 m within 20 seconds are a run, good ones between them or not; it ends at the last of them, and goes on with more.
+      expect(poorAt(after(0), 26, 5000, 6000, 7000).poorAt).toBe(7000)
+      expect(poorAt(after(0), 60, 5000, 15_000, 25_000).poorAt).toBe(25_000)
+      expect(poorAt(after(0), 30, 5000, 6000, 7000, 8000).poorAt).toBe(8000)
+      expect(poorAt(watchFix(poorAt(after(0), 30, 5000, 6000), raw(6500)), 30, 7000).poorAt).toBe(7000)
+      // 25 m is not poor; one poor fix, or two, is not a run, nor are three spread over more than 20 seconds.
+      expect(poorAt(after(0), 25, 5000, 6000, 7000)).not.toHaveProperty('poorAt')
+      expect(poorAt(after(0), 30, 5000)).not.toHaveProperty('poorAt')
+      expect(poorAt(after(0), 30, 5000, 6000)).not.toHaveProperty('poorAt')
+      expect(poorAt(after(0), 30, 5000, 15_000, 25_001)).not.toHaveProperty('poorAt')
+      expect(poorAt(after(0), 30, 5000, 6000).poorTimes).toEqual([5000, 6000])
+      // A fix with no time notes nothing.
+      const w = after(0)
+      expect(watchFix(w, raw(null, 60))).toBe(w)
+    })
+
+    it('keeps them when the machine follows the route from a new place', () => {
+      const w = { ...poorAt(after(0, 60_000), 30, 61_000, 62_000, 63_000), arrived: true }
+      const on = stepWatched(w, FOLLOWED, onRoute(520, 64_000, { at: spot([0, 520]) }), 0)
+      expect(on.watch).toEqual({ ...w, blind: false })
+      expect(on.watch).toMatchObject({ darkAt: 60_000, poorAt: 63_000 })
+    })
+
+    it('is shaky within 4 minutes of a dark spell, or 90 seconds of the end of a run of poor fixes, and not otherwise', () => {
+      const dark = after(0, 60_000)
+      expect([shakyAt(dark, 300_000), shakyAt(dark, 300_001)]).toEqual([true, false])
+      const poor = poorAt(after(0), 30, 3000, 4000, 5000)
+      expect([shakyAt(poor, 95_000), shakyAt(poor, 95_001)]).toEqual([true, false])
+      // One poor fix is not enough: a phone gives one now and then under trees.
+      expect(shakyAt(poorAt(after(0), 30, 5000), 6000)).toBe(false)
+      expect(shakyAt(after(0, 1000, 2000), 3000)).toBe(false)
+      expect(shakyAt(dark, null)).toBe(false)
+      // The machine is told it with every fix.
+      expect(stepWatched(dark, FOLLOWED, onRoute(520, 100_000, { at: spot([0, 520]) }), 0).fix.shaky).toBe(true)
+      expect(stepWatched(dark, FOLLOWED, onRoute(520, 400_000, { at: spot([0, 520]) }), 0).fix.shaky).toBe(false)
+    })
+
+    it('makes a rejoining told then shaky, for the banner to say so, and it waits for the driver all the same', () => {
+      const w = { ...after(0, 60_000), arrived: true }
+      const offThen = state('off', { left: LEFT, near: 1, nearFrom: spot([300, 1300]), remindedAt: 50_000 })
+      const r = stepWatched(w, offThen, onRoute(1430, 100_000, { at: spot([300, 1430]) }), 0)
+      expect(r.event).toBe('rejoined-elsewhere')
+      expect(r.state.rejoin?.shaky).toBe(true)
+      // (Before, it carried on from here a minute on.)
+      expect(stepOffRoute(r.state, onRoute(1500, 160_000)).state).toMatchObject({ phase: 'rejoined', left: LEFT })
+      // Five minutes on, it is not shaky.
+      const later = stepWatched(w, offThen, onRoute(1430, 360_000, { at: spot([300, 1430]) }), 0)
+      expect(later.state.rejoin).not.toHaveProperty('shaky')
+      expect(stepOffRoute(later.state, onRoute(1500, 420_000)).state).toMatchObject({ phase: 'rejoined', left: LEFT })
+    })
   })
 })
 
@@ -1302,7 +1478,6 @@ describe('what is said', () => {
     expect(offRouteSpeech('went-off')).toBe('Off route.')
     expect(offRouteSpeech('remind')).toBe('Still off route.')
     expect(offRouteSpeech('back')).toBe('Back on route.')
-    expect(offRouteSpeech('carried-on')).toBe('Carrying on from here.')
   })
 
   it('says how far further on the route was picked up', () => {
@@ -1771,7 +1946,8 @@ describe('a wrong turn onto a parallel street, and back on the route further on'
 
   it('goes off, reminds, and asks where the driver stands when it is back 700 metres on', () => {
     const d = drive(STRAIGHT, path)
-    expect(events(d)).toEqual(['went-off', 'remind', 'remind', 'rejoined-elsewhere', 'carried-on'])
+    // Then it reminds them where they left it, every 30 s, for the 90 s on to the end. (Before, it carried on from here after a minute.)
+    expect(events(d)).toEqual(['went-off', 'remind', 'remind', 'rejoined-elsewhere', 'remind', 'remind'])
     const asked = first(d, 'rejoined-elsewhere')
     expect(asked.state.phase).toBe('rejoined')
     expect(asked.out).toBeLessThanOrEqual(45)
@@ -1781,18 +1957,32 @@ describe('a wrong turn onto a parallel street, and back on the route further on'
     expect(offRouteSpeech('rejoined-elsewhere', jump(asked))).toMatch(/^Back on the route, (800|850) metres further on\.$/)
   })
 
-  it('does not silently take up the new place: the left one is kept until the driver chooses, or 60 seconds pass', () => {
+  it('does not silently take up the new place: the left one is kept until the driver chooses, however long they go on', () => {
     const d = drive(STRAIGHT, path)
     const asked = first(d, 'rejoined-elsewhere')
     expect(asked.state.left!.along).toBeLessThan(320)
-    const waiting = d.beats.filter((b) => b.i > asked.i && b.time <= asked.time + 59_000)
-    expect(waiting.length).toBeGreaterThan(50)
+    const waiting = d.beats.filter((b) => b.i > asked.i)
+    expect(waiting.length).toBeGreaterThan(80)
     for (const b of waiting) expect(b.state).toMatchObject({ phase: 'rejoined', left: asked.state.left })
-    const carried = first(d, 'carried-on')
-    expect(seconds(asked, carried)).toBeGreaterThanOrEqual(60)
-    expect(seconds(asked, carried)).toBeLessThanOrEqual(61)
-    expect(carried.state.left!.along).toBeGreaterThan(1500)
-    expect(d.state.phase).toBe('on')
+    // Reminded where it is every 30 s from the question.
+    const reminders = d.said.filter((x) => x.beat.i > asked.i).map((x) => seconds(asked, x.beat))
+    expect(reminders).toEqual([30, 60])
+    expect(d.state.phase).toBe('rejoined')
+  })
+
+  it('waits for the driver when the phone was dark just before it was asked, too: it never carries on by itself', () => {
+    // The phone gives no fix for 15 s on the side street: a shaky rejoining (see `shakyAt`). (Before, it carried on from here after a minute.)
+    const d = drive(STRAIGHT, path, { drop: [40, 55] })
+    const asked = first(d, 'rejoined-elsewhere')
+    expect(asked.state.rejoin?.shaky).toBe(true)
+    const waiting = d.beats.filter((b) => b.i > asked.i)
+    expect(seconds(asked, waiting.at(-1)!)).toBeGreaterThan(80)
+    for (const b of waiting) expect(b.state).toMatchObject({ phase: 'rejoined', left: asked.state.left })
+    expect(d.said.filter((x) => x.beat.i > asked.i).map((x) => x.event)).toEqual(['remind', 'remind'])
+    // Tapped, it carries on from the new place.
+    const tapped = drive(STRAIGHT, path, { drop: [40, 55], act: (b) => (b.event === 'rejoined-elsewhere' ? carryOnHere(b.state, b.routeFix!) : undefined) })
+    expect(tapped.state.phase).toBe('on')
+    expect(tapped.state.left!.along).toBeGreaterThan(1950)
   })
 
   it('carries on from the new place when the driver says so, and never asks again', () => {
@@ -1802,19 +1992,30 @@ describe('a wrong turn onto a parallel street, and back on the route further on'
     expect(d.state.left!.along).toBeGreaterThan(1950)
   })
 
-  it('keeps guiding to where it was left when the driver says to take them back, and stays quiet, until they go on along the route instead', () => {
-    const d = drive(STRAIGHT, path, { act: (b) => (b.event === 'rejoined-elsewhere' ? takeMeBack(b.state) : undefined) })
-    expect(events(d)).toEqual(['went-off', 'remind', 'remind', 'rejoined-elsewhere', 'carried-on'])
+  it('keeps guiding to where it was left when the driver says to take them back, reminding them while they get no nearer, until they go on along the route instead', () => {
+    // Taken back at the first question only.
+    let tapped = false
+    const d = drive(STRAIGHT, path, {
+      act: (b) => {
+        if (tapped || b.event !== 'rejoined-elsewhere') return undefined
+        tapped = true
+        return takeMeBack(b.state)
+      },
+    })
     const asked = first(d, 'rejoined-elsewhere')
-    const carried = first(d, 'carried-on')
-    const between = d.beats.filter((b) => b.i > asked.i && b.i < carried.i)
+    const again = d.said.find((x) => x.event === 'rejoined-elsewhere' && x.beat !== asked)!.beat
+    expect(events(d).slice(0, 4)).toEqual(['went-off', 'remind', 'remind', 'rejoined-elsewhere'])
+    const between = d.beats.filter((b) => b.i > asked.i && b.i < again.i)
     expect(between.length).toBeGreaterThan(40)
     for (const b of between) expect(b.state).toMatchObject({ phase: 'returning', left: asked.state.left })
-    // 500 metres on from where they came back, with no nearer to where they left: it carries on from there.
-    expect(carried.progress!.along - asked.progress!.along).toBeGreaterThanOrEqual(RETURN_GIVE_UP_M)
-    expect(carried.progress!.along - asked.progress!.along).toBeLessThan(RETURN_GIVE_UP_M + 30)
-    expect(d.state.phase).toBe('on')
-    expect(d.state.left!.along).toBeGreaterThan(1500)
+    // One reminder of where it is on the way, 30 s after the first fix after the tap that got them no nearer.
+    expect(d.said.filter((x) => x.beat.i > asked.i && x.beat.i < again.i).map((x) => [x.event, seconds(asked, x.beat)])).toEqual([['remind', 31]])
+    // 500 metres on from where they came back, with no nearer to where they left: it asks again, and waits. (Before, it carried on from there.)
+    expect(again.progress!.along - asked.progress!.along).toBeGreaterThanOrEqual(RETURN_GIVE_UP_M)
+    expect(again.progress!.along - asked.progress!.along).toBeLessThan(RETURN_GIVE_UP_M + 30)
+    expect(again.state).toMatchObject({ phase: 'rejoined', left: asked.state.left })
+    for (const b of d.beats.filter((b) => b.i > again.i)) expect(b.state).toMatchObject({ phase: 'rejoined', left: asked.state.left })
+    expect(d.state.phase).toBe('rejoined')
   })
 
   it('goes the whole way back: off again on the way, asks again at the start, and is back where it was left', () => {

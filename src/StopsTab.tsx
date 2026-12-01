@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { addedOffRouteNote } from './addedStops'
-import { onlyInTransit, quietHouseIds, quietNote, quietReachFor, quietText, sideGuessed, stopOffRoute, stopQuietReasons, stopRoadSides, type RoadSide } from './alerts'
+import { onlyInTransit, quietable, quietHouseIds, quietNote, quietReachFor, quietText, sideGuessed, stopOffRoute, stopQuietReasons, stopRoadSides, unthrownBlockIds, type RoadSide } from './alerts'
 import { BundleOrderEditor } from './BundleOrderEditor'
 import { setupBundles } from './bundles'
 import { STOP_COLOR } from './colors'
@@ -17,6 +17,8 @@ import {
   MAX_ADDRESS,
   MAX_LABEL,
   MAX_NOTE,
+  papersFilled,
+  papersFor,
   parseQty,
   qtyProblem,
   stopAt,
@@ -24,6 +26,8 @@ import {
   stopIncomplete,
   stopName,
   stopWhere,
+  unusualBlocks,
+  USUAL_BLOCK_PAPERS,
 } from './routeEdit'
 import { PhotoDialog } from './PhotoDialog'
 import { StopDialog } from './StopDialog'
@@ -54,6 +58,8 @@ interface Row {
   /** What it is called, how many papers a bundle drop gets or are thrown at an apartment block and what a special request says, as typed. The address is the line that was looked up. */
   name: string
   qty: string
+  /** Whether `qty` is the two filled in for an apartment block, not typed in since (see `papersFor`): only that two goes when another kind is chosen. */
+  filled?: boolean
   note: string
 }
 
@@ -61,8 +67,11 @@ interface Props {
   route: Route
   type: StopType
   onType: (t: StopType) => void
+  /** What the Papers box for placing a stop on the map holds, and whether that is the two filled in for an apartment block, not typed in since (see `papersFor`). */
   qty: string
-  onQty: (q: string) => void
+  qtyFilled?: boolean
+  /** The Papers box changed: typed in (`filled` left out), or filled in or emptied by a change of kind. */
+  onQty: (q: string, filled?: boolean) => void
   note: string
   onNote: (n: string) => void
   label: string
@@ -73,7 +82,7 @@ interface Props {
   onPlacing: (on: boolean) => void
   canMark: boolean
   onMarkHere: () => void
-  /** Adds the stops, and says what to tell the driver about any whose side of the road couldn't be told. */
+  /** Adds the stops, and says what to tell the driver about any whose side of the road couldn't be told, and any apartment block on no side thrown. */
   onAdd: (stops: Stop[]) => string
   onPickSide: (id: string) => void
   /** A stop's name, address, papers and note changed. Anything left out is taken off the stop. */
@@ -81,6 +90,8 @@ interface Props {
   onRemove: (id: string) => void
   onFocus: (p: Pt) => void
   onNotice: (message: string | null) => void
+  /** Sets every apartment block to the usual two papers, once the driver has said yes to it (see `blocksToUsual`). Left out, the button for it isn't shown. */
+  onBlocksToUsual?: () => void
   /** The order the driver drops the bundles in (stop ids), and a change to it: set under the list of stops, once there are two or more. Left out, the order isn't shown. */
   bundleOrder?: readonly string[]
   onBundleOrder?: (order: string[]) => void
@@ -156,8 +167,9 @@ export function StopsTab(p: Props) {
               // the list says so, and asks for a side, on a Port or Starboard stretch as on Both, instead of showing the side thrown as its own.
               sides: stopRoadSides(p.route, occs, s.id).map((side, i) => (guessed[i] ? null : side)),
               reasons: stopQuietReasons(p.route, occs, s.id, reachM),
-              // Nothing is thrown where it is only transit, so a no-throw house there never alerts and needs no side.
-              transitOnly: s.type === 'nothrow' && onlyInTransit(p.route, occs, s.id, reachM),
+              // Nothing is thrown where it is only transit, so a no-throw house there never alerts and needs no side, and an apartment block
+              // there alerts once, on its first pass, and is flagged for that, not for its side.
+              transitOnly: quietable(s.type) && onlyInTransit(p.route, occs, s.id, reachM),
               // A stop off the route is told so, with how far off it is.
               off: stopOffRoute(occs, s.id),
               offM: occs.find((o) => o.stop.id === s.id)?.off ?? 0,
@@ -171,8 +183,12 @@ export function StopsTab(p: Props) {
       ),
     [p.route, occs, reachM],
   )
-  // The no-throw houses that never alert, as they are in transit or on the side that isn't thrown.
+  // The no-throw houses that never alert, as they are in transit or on the side that isn't thrown, and the apartment blocks on no side
+  // thrown, which alert on their first pass anyway.
   const quietCount = useMemo(() => quietHouseIds(p.route, occs, reachM).size, [p.route, occs, reachM])
+  const unthrownCount = useMemo(() => unthrownBlockIds(p.route, occs, reachM).size, [p.route, occs, reachM])
+  // The apartment blocks that do not have the usual two papers, for the button that sets them all to it.
+  const unusual = unusualBlocks(p.route).length
   // The bundle drops, each once in the order the route first reaches it, for putting them in the order they are delivered.
   const bundles = useMemo(() => setupBundles(occs), [occs])
   const noun = NOUN[p.type]
@@ -206,7 +222,8 @@ export function StopsTab(p: Props) {
     const ctl = new AbortController()
     abort.current = ctl
     setBusy(true)
-    setRows(lines.map((line) => ({ line, status: 'waiting', selected: false, name: '', qty: '', note: '' })))
+    // An apartment block starts at the usual two papers, as nearly every one gets: the box can be changed, or emptied for no amount.
+    setRows(lines.map((line) => ({ line, status: 'waiting', selected: false, name: '', qty: isBlock ? String(USUAL_BLOCK_PAPERS) : '', filled: isBlock, note: '' })))
     for (let i = 0; i < lines.length; i++) {
       if (ctl.signal.aborted) break
       patch(i, { status: 'looking' })
@@ -219,6 +236,19 @@ export function StopsTab(p: Props) {
       }
     }
     setBusy(false)
+  }
+
+  /**
+   * Another kind of stop is chosen: an apartment block chosen with the Papers box empty starts at the usual two, and that two goes again when
+   * another kind is chosen, unless it has been typed in since (see `papersFor`), in the box for placing one on the map and in the box of each
+   * address looked up.
+   */
+  const chooseType = (t: StopType) => {
+    const papers = papersFor(p.type, t, p.qty, p.qtyFilled)
+    const filled = papersFilled(p.type, t, p.qty, p.qtyFilled)
+    if (papers !== p.qty || filled !== !!p.qtyFilled) p.onQty(papers, filled)
+    setRows((rs) => rs.map((r) => ({ ...r, qty: papersFor(p.type, t, r.qty, r.filled), filled: papersFilled(p.type, t, r.qty, r.filled) })))
+    p.onType(t)
   }
 
   const cancel = () => {
@@ -257,7 +287,7 @@ export function StopsTab(p: Props) {
   return (
     <>
       <div className="stop-types">
-        <Segmented label="Type of stop" value={p.type} options={TYPE_OPTIONS} onChange={p.onType} />
+        <Segmented label="Type of stop" value={p.type} options={TYPE_OPTIONS} onChange={chooseType} />
       </div>
 
       <div className="section-label">Add by address</div>
@@ -358,7 +388,7 @@ export function StopsTab(p: Props) {
                           aria-label={`Papers for ${r.line}`}
                           aria-invalid={!!qtyProblem(r.qty)}
                           enterKeyHint="done"
-                          onChange={(e) => patch(i, { qty: e.target.value })}
+                          onChange={(e) => patch(i, { qty: e.target.value, filled: false })}
                         />
                       )}
                     </div>
@@ -455,9 +485,11 @@ export function StopsTab(p: Props) {
             {p.route.stops.map((s) => {
               const { sides, reasons, transitOnly, off, offM, far } = listed.get(s.id)!
               const unknown = sides.every((x) => x === null)
-              // Why a no-throw house won't alert, on every pass or on some: in transit, or on the side that isn't thrown.
-              const why = quietText(reasons)
+              // Why a no-throw house or an apartment block won't alert, on every pass or on some: in transit, or on the side that isn't thrown.
+              const why = quietText(reasons, s.type)
               const quietAll = reasons.length > 0 && reasons.every((r) => r !== null)
+              // An apartment block on no side thrown alerts on its first pass anyway, and is shown in orange: its side, or a stretch's, is likely wrong.
+              const anyway = s.type === 'block' && quietAll
               return (
                 <li className="row stop-row" key={s.id}>
                   <span className="dot" style={{ background: STOP_COLOR[s.type] }} />
@@ -469,13 +501,13 @@ export function StopsTab(p: Props) {
                       {/* A bundle drop or apartment block with no amount, or a request with no note, says so, since its alert can't say what to do. */}
                       <span className={stopIncomplete(s) ? 'warn-text' : undefined}>{stopDetail(s)}</span> ·{' '}
                       {/* A house that is quiet is told so before it is told to be off the route: it can be a little further than the route's width and still be kept quiet. */}
-                      {quietAll ? why : off ? `off the route (${formatDistance(offM)})` : why ? `${sidesText(sides)}, ${why}` : sidesText(sides)}
+                      {anyway ? <span className="warn-text">{why}</span> : quietAll ? why : off ? `off the route (${formatDistance(offM)})` : why ? `${sidesText(sides)}, ${why}` : sidesText(sides)}
                     </div>
                   </button>
                   {!far && (
                     <button
                       className="chip-btn"
-                      data-warn={(unknown && !transitOnly) || undefined}
+                      data-warn={(unknown && !transitOnly) || (anyway && !transitOnly) || undefined}
                       aria-label={`Side of the road: ${sidesText(sides)}. Tap to change.`}
                       onClick={() => p.onPickSide(s.id)}
                     >
@@ -500,7 +532,12 @@ export function StopsTab(p: Props) {
               )
             })}
           </ul>
-          {quietCount > 0 && <p className="footnote">{quietNote(quietCount)}</p>}
+          {(quietCount > 0 || unthrownCount > 0) && <p className="footnote">{quietNote(quietCount, unthrownCount)}</p>}
+          {unusual > 0 && p.onBlocksToUsual && (
+            <button className="btn secondary block" onClick={p.onBlocksToUsual}>
+              Set every apartment block to {USUAL_BLOCK_PAPERS} papers
+            </button>
+          )}
         </>
       )}
 

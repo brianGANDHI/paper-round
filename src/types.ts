@@ -50,6 +50,8 @@ export interface Route {
 /**
  * What a change of side part way through a round made of a pass at the head of a court (see `keepAlertsAhead` in alerts.ts): left out,
  * as it is thrown only on the leg the driver has gone by and is quiet on the leg still ahead, or kept on the leg ahead, where it is thrown.
+ * `ahead` is also for the first pass of an apartment block that the change left on no side thrown, behind the driver: its alert is kept on
+ * the next place the route passes it (see `resumedLegs`).
  */
 export type CourtLeg = 'out' | 'ahead'
 
@@ -76,6 +78,13 @@ export interface RoundState {
    * none, and by rounds saved before it existed.
    */
   courtLegs?: Record<string, CourtLeg>
+  /**
+   * The passes of apartment blocks that came up and were really driven past, by the same keys: each settles every other pass of its block
+   * (see blockPasses.ts), so a block alerts only until it has been driven past once on a side thrown, and a skip or a carry-on past the spot
+   * keeps that so. Always a subset of the stops done: see `reconcile` in bundles.ts. Left out when there are none, and by rounds saved before
+   * it existed.
+   */
+  passedBlocks?: string[]
 }
 
 /**

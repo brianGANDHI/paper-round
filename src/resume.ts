@@ -1,3 +1,4 @@
+import { settledByBlocks } from './blockPasses'
 import { handledUpTo, type Occurrence } from './geo'
 import type { CourtLeg, RoundState, StopType } from './types'
 
@@ -33,6 +34,9 @@ const metres = (n: number | undefined): number => (typeof n === 'number' && Numb
  * nor any other pass of it counts as the last stop done. (The furthest got is kept with the round every hundred metres, and that
  * already covers a bundle dropped at the spot.)
  *
+ * The same goes for an apartment block driven past (see `RoundState.passedBlocks`): its other passes are done with it, so they say nothing of
+ * where the driver is, though the pass driven past does.
+ *
  * A house at the head of a court is passed on both legs by one pass and alerts on the one it is thrown on, which need not be the leg
  * nearest it (see `alertable`), so its being done counts as far as the earlier leg only (see `handledUpTo`): carried on from the way back
  * of the court, the round could never come back for the stops still to do on the way in. `allOccs` can be all the occurrences of the
@@ -41,7 +45,8 @@ const metres = (n: number | undefined): number => (typeof n === 'number' && Numb
 export function continueFrom(round: RoundState, allOccs: readonly Occurrence[], handled: ReadonlySet<string>): number {
   const dropped = new Set(round.dropped ?? [])
   const droppedStops = new Set(allOccs.filter((o) => dropped.has(o.key)).map((o) => o.stop.id))
-  const evidence = allOccs.filter((o) => !droppedStops.has(o.stop.id))
+  const settled = new Set(settledByBlocks(round, allOccs))
+  const evidence = allOccs.filter((o) => !droppedStops.has(o.stop.id) && !settled.has(o.key))
   return Math.max(metres(round.startM), metres(round.furthest), handledUpTo(evidence, handled))
 }
 

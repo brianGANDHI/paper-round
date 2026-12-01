@@ -3,6 +3,7 @@ import { SIDE_COLOR } from './colors'
 import { Icon } from './Icon'
 import { passNote, type PassView } from './passes'
 import { formatDistance, sections } from './routeEdit'
+import { onSideButtons } from './setupView'
 import { BRUSH_OPTIONS } from './sideOptions'
 import { Banner, Empty, Segmented } from './ui'
 import type { Route, Side } from './types'
@@ -25,7 +26,13 @@ interface Props {
   brush: Side
   onBrush: (side: Side) => void
   paintStarted: boolean
-  onFocus: (index: number) => void
+  /**
+   * Whether the list can be seen and is at rest. A stretch picked while it isn't (the panel is down to its step names, or still coming down from
+   * full height) is brought into view when it is.
+   */
+  shown?: boolean
+  /** A stretch's card tapped: `bySide` when the tap was on its side buttons, which change its side and leave the panel where it is. */
+  onFocus: (index: number, bySide: boolean) => void
   onSide: (index: number, side: Side) => void
   onMerge: (index: number) => void
   onRepeat: (index: number) => void
@@ -43,6 +50,7 @@ export function SidesTab({
   brush,
   onBrush,
   paintStarted,
+  shown = true,
   onFocus,
   onSide,
   onMerge,
@@ -51,10 +59,10 @@ export function SidesTab({
   onBack,
   onNext,
 }: Props) {
-  // A stretch picked on the map comes into view in the list.
+  // A stretch picked on the map comes into view in the list, once the list can be seen.
   useEffect(() => {
-    if (focus !== null) document.getElementById(`section-${focus}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  }, [focus])
+    if (focus !== null && shown) document.getElementById(`section-${focus}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [focus, shown])
 
   if (route.points.length < 2) {
     return (
@@ -105,7 +113,7 @@ export function SidesTab({
         const view = views[s.index]
         const note = passNote(view)
         return (
-          <div key={s.idx} id={`section-${s.index}`} className={focus === s.index ? 'card on' : 'card'} onClick={() => onFocus(s.index)}>
+          <div key={s.idx} id={`section-${s.index}`} className={focus === s.index ? 'card on' : 'card'} onClick={(e) => onFocus(s.index, onSideButtons(e.target))}>
             <div className="card-head">
               <span className="dot" style={{ background: SIDE_COLOR[s.side] }} />
               <div className="grow">

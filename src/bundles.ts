@@ -726,17 +726,25 @@ const unique = (keys: readonly string[]): string[] => [...new Set(keys)]
 
 /**
  * The round with its lists made consistent: what was dropped or missed is kept only while it is still done, and nothing is both
- * (dropped wins). Duplicates and anything that is not a key are dropped too. Use it whenever the stops done change, with the new
+ * (dropped wins). So are the apartment blocks driven past (`passedBlocks`). Duplicates and anything that is not a key are dropped too. Use it whenever the stops done change, with the new
  * list in place: `reconcile({ ...round, handledStopIds })`. Empty lists are left out, and how far the round got and where it
  * started are kept as they are. A new round is returned, and the one given is not changed.
  */
 export function reconcile(round: RoundState): RoundState {
-  const { dropped: d, missed: m, handledStopIds, ...rest } = round
+  const { dropped: d, missed: m, passedBlocks: p, handledStopIds, ...rest } = round
   const done = new Set(handledStopIds)
   const dropped = unique(strings(d)).filter((k) => done.has(k))
   const droppedSet = new Set(dropped)
   const missed = unique(strings(m)).filter((k) => done.has(k) && !droppedSet.has(k))
-  return { ...rest, handledStopIds: [...handledStopIds], ...(dropped.length ? { dropped } : {}), ...(missed.length ? { missed } : {}) }
+  // The apartment blocks driven past are kept on the same terms (see `RoundState.passedBlocks`).
+  const passedBlocks = unique(strings(p)).filter((k) => done.has(k))
+  return {
+    ...rest,
+    handledStopIds: [...handledStopIds],
+    ...(dropped.length ? { dropped } : {}),
+    ...(missed.length ? { missed } : {}),
+    ...(passedBlocks.length ? { passedBlocks } : {}),
+  }
 }
 
 /** Where one pass of a bundle stop stands in the round: still to come ('open'), done with nothing recorded ('skipped'), missed, or dropped. */

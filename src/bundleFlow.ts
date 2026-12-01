@@ -21,6 +21,7 @@ import {
   type PassStates,
   type RowStatus,
 } from './bundles'
+import { settleBlocks } from './blockPasses'
 import { byPosition, type Occurrence } from './geo'
 import { handledForResume, slackFor } from './resume'
 import type { NextBundle } from './RoundBar'
@@ -36,16 +37,27 @@ import type { Pt, RoundState, StopType } from './types'
  * The round to keep when the stops done change: the new list of stops done, how far the round got and where it started, with the
  * bundles dropped and missed carried over from `prev` (only those still among the stops done survive: see `reconcile`). The screen
  * builds the round afresh at each save, so without this a save would forget every drop. `missedKeys` are bundles driven past just
- * now with no tap; they must be among `handledStopIds` and are recorded as missed. Nothing in `prev` is changed.
+ * now with no tap; they must be among `handledStopIds` and are recorded as missed. The apartment blocks driven past (`passedBlocks`) are
+ * carried over in the same way, with `passedKeys`, the passes of blocks just driven past (see `passedBlocks` in blockPasses.ts), added to
+ * them; they too must be among `handledStopIds`. Nothing in `prev` is changed.
  */
-export function savedRound(prev: RoundState, handledStopIds: readonly string[], furthest: number | undefined, startM: number, missedKeys: readonly string[] = []): RoundState {
+export function savedRound(
+  prev: RoundState,
+  handledStopIds: readonly string[],
+  furthest: number | undefined,
+  startM: number,
+  missedKeys: readonly string[] = [],
+  passedKeys: readonly string[] = [],
+): RoundState {
   const { dropped, missed } = prev
+  const passedBlocks = [...(prev.passedBlocks ?? []), ...passedKeys]
   const next = reconcile({
     handledStopIds: [...handledStopIds],
     ...(furthest ? { furthest } : {}),
     ...(startM > 0 ? { startM } : {}),
     ...(dropped ? { dropped } : {}),
     ...(missed ? { missed } : {}),
+    ...(passedBlocks.length ? { passedBlocks } : {}),
   })
   return missedKeys.length ? markMissed(next, missedKeys) : next
 }
@@ -62,6 +74,10 @@ export function savedRound(prev: RoundState, handledStopIds: readonly string[], 
  * With `keepBundles`, as when the round carries on from where the driver came back onto the route, the spot decides only the other stops:
  * every pass of a bundle stays exactly as it was, drops and misses kept on either side of the spot. The driver may be working down their list out
  * of route order, or going back for a bundle: the bundles still to do are not swept, and those dealt with do not come up again.
+ *
+ * An apartment block is like a bundle stop that was dropped: one driven past on a pass before the spot (see `RoundState.passedBlocks`) has its
+ * later passes done too, and does not alert again; one driven past after the spot is forgotten, and comes up again on every pass. One whose pass
+ * before the spot is done only by the spot was never seen, so its later passes still alert.
  */
 export function restartedRound(prev: RoundState, occs: readonly Occurrence[], metres: number, slack: number, fresh = false, keepBundles = false): RoundState {
   if (metres <= 0) return { handledStopIds: [] }
@@ -70,7 +86,7 @@ export function restartedRound(prev: RoundState, occs: readonly Occurrence[], me
   const handledStopIds = keepBundles
     ? [...handledForResume(occs.filter((o) => o.stop.type !== 'bundle'), metres, slack), ...occs.filter((o) => o.stop.type === 'bundle' && had.has(o.key)).map((o) => o.key)]
     : handledForResume(occs, metres, slack)
-  return settleDrops({ ...base, handledStopIds, startM: metres, furthest: metres }, occs)
+  return settleBlocks(settleDrops({ ...base, handledStopIds, startM: metres, furthest: metres }, occs), occs)
 }
 
 /**
@@ -83,7 +99,7 @@ export const freshStart = (skip: boolean, over: boolean): boolean => !skip && ov
 /**
  * What starting or skipping to `metres` along the route does to the stops, as the words that tell the driver say it: how many not yet
  * done count as done (those before it) and how many done come up again (those after it, except the later passes of a stop whose drop
- * stays, which stay done). It goes by `restartedRound`, so what the sheets say is what is done.
+ * stays, or of an apartment block driven past before it, which stay done). It goes by `restartedRound`, so what the sheets say is what is done.
  */
 export function restartEffect(
   round: RoundState,

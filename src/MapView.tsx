@@ -1,5 +1,16 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { divIcon, marker as leafletMarker, type DivIcon, type Marker as LeafletMarker, type MapOptions, type PathOptions } from 'leaflet'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import {
+  divIcon,
+  marker as leafletMarker,
+  point as leafletPoint,
+  type DivIcon,
+  type LeafletEventHandlerFnMap,
+  type Map as LeafletMap,
+  type Marker as LeafletMarker,
+  type MapOptions,
+  type PathOptions,
+  type Point,
+} from 'leaflet'
 import {
   AttributionControl,
   CircleMarker,
@@ -13,17 +24,20 @@ import {
 } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { alertable, quietHouseIds } from './alerts'
-import { BLOCK_MARK_HTML, BLOCK_MARK_PX, BLOCK_PANE, blockMarkClass, LINE_PANES, SIDE_COLOR, STOP_COLOR, type LineStyle } from './colors'
+import { BLOCK_MARK_HTML, BLOCK_MARK_PX, BLOCK_PANE, blockMarkClass, GUIDE_COLOR, GUIDE_LINE, LINE_PANES, NAV_DARK, NEXT_LINE, NEXT_MARK_PANE, SIDE_COLOR, STOP_COLOR, TURN_LINE, type LineStyle } from './colors'
 import { arrowsAlong, awayBearing, haversine, occurrences, pathLength, screenPlace, splitPathAt, type Place } from './geo'
 import { bottomCover, drivenCut, drivenShare, followZoom, headingUpFrac, headingUpLayout, isAhead, userInput, type UserInput } from './mapHeading'
+import { chevronsBetween, drawnPlace, endBearing, NEXT_CHEVRON_MIN_ZOOM, nextWindow, piecesBetween, TURN_LEAD_M, turnPieces } from './mapNext'
 import { drawsArrows, fitPaddingFor, lineStyleFor, mapOptions } from './mapOverview'
 import { houseNumber } from './routeEdit'
 import { passViews, type PassView } from './passes'
-import { GLIDE_MS, markerAt, type Mover, type PlaybackHandles } from './playback'
+import { drawnStretches, GLIDE_MS, markerAt, previewEnd, type DrawnStretch, type Mover, type PlaybackHandles } from './playback'
 import { AUSTRALIA } from './region'
-import { followAnimation, settleZoom, stepZoom } from './roundView'
-import type { Pt, Route, Side } from './types'
+import { followAnimation, settleZoom, stepZoom, type ZoomGoal } from './roundView'
+import { handlesInView, type ViewBox } from './setupView'
+import { SIDES, type Pt, type Route, type Side } from './types'
 import './block.css'
+import './mapNext.css'
 
 /** Ask the map to move. A new `key` makes it move again, even to the same place. */
 export interface ViewCmd {
@@ -33,6 +47,11 @@ export interface ViewCmd {
   bounds?: Pt[]
   /** Zoom in (+1) or out (-1) by this many levels, about the middle of the map: the driver's dot while following. Animated. */
   zoomBy?: number
+  /**
+   * Where a `zoomBy` step zooms about instead, in pixels from the map's top left corner, such as the middle of the part of the map a panel
+   * leaves clear (Setup's zoom buttons). Quick presses still add up, each about this point. Left out, the middle of the map, as on the round.
+   */
+  about?: { x: number; y: number }
 }
 
 const toLatLng = (p: Pt): [number, number] => [p.lat, p.lng]
@@ -312,8 +331,8 @@ function FitRegion({ cover, street }: { cover: Cover; street: StreetNext }) {
 
 function ViewController({ view, cover, street }: { view?: ViewCmd; cover: Cover; street: StreetNext }) {
   const map = useMap()
-  /** The zoom the zoom buttons are heading for: a press made while the map is still zooming from the last one steps from there (see `stepZoom`). */
-  const goal = useRef<number | null>(null)
+  /** The zoom the zoom buttons are heading for, and what about: a press made while the map is still zooming from the last one steps from there (see `stepZoom`). */
+  const [goal] = useState<ZoomGoal<Point>>(() => ({ current: null, about: null }))
   // Whatever the zoom was heading for, a press that was lost to the animation is made up for when the map has stopped zooming.
   useEffect(() => {
     const settle = () => settleZoom(map, goal)
@@ -321,7 +340,7 @@ function ViewController({ view, cover, street }: { view?: ViewCmd; cover: Cover;
     return () => {
       map.off('zoomend', settle)
     }
-  }, [map])
+  }, [map, goal])
   useEffect(() => {
     if (!view) return
     const covered = cover(map.getSize().y)
@@ -335,8 +354,8 @@ function ViewController({ view, cover, street }: { view?: ViewCmd; cover: Cover;
       // Centre in the part of the map the bottom panel leaves visible, not behind it.
       map.panBy([0, Math.round(covered / 2)], { animate: false })
     }
-    // A step in or out is about the middle of the map.
-    if (view.zoomBy) stepZoom(map, goal, view.zoomBy)
+    // A step in or out is about the middle of the map, or the point given (Leaflet takes a point of its own for that).
+    if (view.zoomBy) stepZoom(map, goal, view.zoomBy, view.about ? leafletPoint(view.about.x, view.about.y) : null)
     // Only a new command moves the map.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view?.key])
@@ -371,6 +390,96 @@ function arrowIcon(bearing: number, transit: boolean): DivIcon {
   }
   return icon
 }
+
+/*
+ * The round's own lines (see mapNext.ts): the bold line of the next part of the route from where the app has you, the turn the card shows drawn big on
+ * it, and the guide line back to where the route was left, with their marks. They are in panes of their own, over the route and under the apartment
+ * blocks, the stops and the driver's dot (see `LINE_PANES.next` and `NEXT_MARK_PANE`).
+ */
+
+/** Nothing to draw: an empty line, the same one each time, so a line that has nothing to draw is not handed a new one at every fix. */
+const NO_LINE: [number, number][][] = []
+/** The lines as drawn, for a map that draws none of the round's own lines. */
+const NO_DRAWN: DrawnStretch[] = []
+
+/** The arrowhead of the turn drawn big goes over the chevrons, and the ring where the route was left over both (a marker's own place on the screen counts too, by less than this). */
+const TURN_HEAD_Z = 100_000
+const GUIDE_END_Z = 200_000
+
+/** A whole number of degrees from 0 to 359, rounded to `step`, so a few icons serve every way. */
+const roundDeg = (deg: number, step: number) => (((Math.round(deg / step) * step) % 360) + 360) % 360
+
+const chevronIcons = new Map<number, DivIcon>()
+/** A chevron on the bold line, pointing `bearing` degrees: small and white on the side's colour. It is not one of the route's direction arrows, which stay as they were elsewhere. */
+function chevronIcon(bearing: number): DivIcon {
+  const deg = roundDeg(bearing, 10)
+  let icon = chevronIcons.get(deg)
+  if (!icon) {
+    icon = divIcon({
+      className: 'next-chevron',
+      html: `<span style="transform:rotate(${deg}deg)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" focusable="false"><path d="M3 9.5 7 5.5 11 9.5" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`,
+      iconSize: [14, 14],
+      iconAnchor: [7, 7],
+    })
+    chevronIcons.set(deg, icon)
+  }
+  return icon
+}
+
+const turnHeadIcons = new Map<number, DivIcon>()
+/** The arrowhead at the end of the turn drawn big, pointing `bearing` degrees: white with a dark edge, as the turn's line is. */
+function turnHeadIcon(bearing: number): DivIcon {
+  const deg = roundDeg(bearing, 5)
+  let icon = turnHeadIcons.get(deg)
+  if (!icon) {
+    icon = divIcon({
+      className: 'turn-head',
+      html: `<span style="transform:rotate(${deg}deg)"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true" focusable="false"><path d="M13 2.5 23 21.5 13 17 3 21.5Z" fill="#fff" stroke="${NAV_DARK}" stroke-width="2.5" stroke-linejoin="round"/></svg></span>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    })
+    turnHeadIcons.set(deg, icon)
+  }
+  return icon
+}
+
+let guideEndCache: DivIcon | undefined
+/** Where the route was left, at the end of the guide line: a pulsing amber ring round an amber dot, bigger than a stop, so it is plain where to go back to. */
+const guideEndIcon = () =>
+  (guideEndCache ??= divIcon({
+    className: 'guide-end',
+    html: `<span class="guide-end-ring" style="border-color:${GUIDE_COLOR}"></span><span class="guide-end-dot" style="background:${GUIDE_COLOR}"></span>`,
+    iconSize: [44, 44],
+    iconAnchor: [22, 22],
+  }))
+
+/**
+ * Leaves the chevrons along the bold line off while the map is zoomed out further than `NEXT_CHEVRON_MIN_ZOOM`, where 30 m apart they would run
+ * together and hide the side's colour of the line they are on: a class on the map (see mapNext.css), set as each zoom ends, so no chevron is redrawn.
+ */
+function ChevronZoom() {
+  const map = useMap()
+  useEffect(() => {
+    const el = map.getContainer()
+    const set = () => el.classList.toggle('next-far', map.getZoom() < NEXT_CHEVRON_MIN_ZOOM)
+    set()
+    map.on('zoomend', set)
+    return () => {
+      map.off('zoomend', set)
+      el.classList.remove('next-far')
+    }
+  }, [map])
+  return null
+}
+
+/** A chevron as the map hands it to Leaflet, kept for as long as it stays on the bold line, so it is not moved or drawn again as the line moves on. */
+interface KeptChevron {
+  key: number
+  at: [number, number]
+  icon: DivIcon
+}
+/** The chevrons made for each set of drawn lines (which is new whenever the route is), by which multiple of `CHEVRON_EVERY_M` along the route each is at. */
+const chevronsKept = new WeakMap<readonly DrawnStretch[], Map<number, KeptChevron>>()
 
 const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c)
 
@@ -430,58 +539,100 @@ let midIconCache: DivIcon | undefined
 /** The "+" halfway along a stretch: tap it to add a point there. */
 const midIcon = () => (midIconCache ??= divIcon({ className: 'mid', html: '<span>+</span>', iconSize: [36, 36], iconAnchor: [18, 18] }))
 
-/** Stretches shorter than this are too small for a "+" handle. */
-const MID_HANDLE_MIN_M = 30
-
 const where = (e: { target: unknown }): Pt => {
   const at = (e.target as LeafletMarker).getLatLng()
   return { lat: at.lat, lng: at.lng }
 }
 
-interface HandlesProps {
-  points: Pt[]
-  selected: number | null
+/**
+ * What a tap, a drag and a drop on the handles do, and who is told when the handles show or go as the map is zoomed in or out. They are
+ * read when they happen, from the same object always, so a new drawing of the map (at each GPS fix) never draws the handles again.
+ */
+interface HandleEvents {
   onTap?: (index: number) => void
   onDrag?: (index: number, pos: Pt) => void
   onDrop?: (index: number, pos: Pt) => void
   onMid?: (segment: number) => void
+  onShown?: (shown: boolean) => void
 }
 
-/** Draggable handles on every point, and "+" handles on the longer stretches between them. */
-function EditHandles({ points, selected, onTap, onDrag, onDrop, onMid }: HandlesProps) {
+interface HandlesProps {
+  points: Pt[]
+  selected: number | null
+  events: RefObject<HandleEvents>
+}
+
+/** The zoom the map is at and the part of the world it shows. */
+function viewOf(map: LeafletMap): { zoom: number; box: ViewBox } {
+  const b = map.getBounds()
+  return { zoom: map.getZoom(), box: { south: b.getSouth(), west: b.getWest(), north: b.getNorth(), east: b.getEast() } }
+}
+
+/**
+ * Draggable handles on the route's points, and "+" handles on the longer stretches between them: only zoomed in close, and only those on the
+ * screen or near it (see `handlesInView`), worked out again each time the map has been moved or zoomed. Further out they would lie on top of
+ * one another all along the route, and a drag of the map that started on the route would move a point instead. They are drawn again only
+ * when the points, the point picked or the view change, not when the rest of the map is.
+ */
+const EditHandles = memo(function EditHandles({ points, selected, events }: HandlesProps) {
+  const map = useMap()
+  const [view, setView] = useState(() => viewOf(map))
+  useEffect(() => {
+    const moved = () => setView(viewOf(map))
+    map.on('moveend zoomend', moved)
+    return () => {
+      map.off('moveend zoomend', moved)
+    }
+  }, [map])
+  const shown = useMemo(() => handlesInView(points, view.zoom, view.box), [points, view])
+  const on = shown !== null
+  useEffect(() => {
+    events.current.onShown?.(on)
+  }, [on, events])
+  // Each handle's events, made once for its index, so a handle drawn again is not given new ones (which Leaflet would take off and put back).
+  const [made] = useState(() => new Map<string, LeafletEventHandlerFnMap>())
+  const handlers = (key: string, make: () => LeafletEventHandlerFnMap) => {
+    let h = made.get(key)
+    if (!h) {
+      h = make()
+      made.set(key, h)
+    }
+    return h
+  }
+  if (!shown) return null
   return (
     <>
-      {points.slice(0, -1).map((a, i) => {
+      {shown.mids.map((i) => {
+        const a = points[i]
         const b = points[i + 1]
-        if (haversine(a, b) < MID_HANDLE_MIN_M) return null
         return (
           <Marker
             key={`m${i}`}
             position={[(a.lat + b.lat) / 2, (a.lng + b.lng) / 2]}
             icon={midIcon()}
             keyboard={false}
-            eventHandlers={{ click: () => onMid?.(i) }}
+            eventHandlers={handlers(`m${i}`, () => ({ click: () => events.current.onMid?.(i) }))}
           />
         )
       })}
-      {points.map((p, i) => (
+      {shown.points.map((i) => (
         <Marker
           key={`v${i}`}
-          position={toLatLng(p)}
+          position={toLatLng(points[i])}
           icon={vertexIcon(i === selected)}
           draggable
           keyboard={false}
           zIndexOffset={i === selected ? 1000 : 500}
-          eventHandlers={{
-            click: () => onTap?.(i),
-            drag: (e) => onDrag?.(i, where(e)),
-            dragend: (e) => onDrop?.(i, where(e)),
-          }}
+          eventHandlers={handlers(`v${i}`, () => ({
+            click: () => events.current.onTap?.(i),
+            drag: (e) => events.current.onDrag?.(i, where(e)),
+            dragend: (e) => events.current.onDrop?.(i, where(e)),
+          }))}
         />
       ))}
     </>
   )
-}
+})
 
 /** Preview the Drive's marker: an arrow in a dark disc, pointing the way the route goes. Not the blue dot of the phone's own position, so the two are never mixed up. */
 const CAR_HTML =
@@ -586,8 +737,19 @@ interface Props {
   headingUp?: boolean
   /** The way the driver is heading, in degrees clockwise from north, unwrapped (it may be past 360 or below 0, so it never turns the long way round). Null when it isn't known: the map stays north up. */
   heading?: number | null
-  /** A dashed line from one place to another, such as from the phone back to where the route was left. */
-  guide?: { from: Pt; to: Pt } | null
+  /**
+   * The guide line back to where the route was left: from the phone (`from`) to the place `along` metres along the route, on the line drawn for it
+   * (beside the other pass, on a road driven twice), with a ring there. Bold amber dashes on a dark casing, under the stops and the dot. Only the round gives it.
+   */
+  guide?: { from: Pt; along: number } | null
+  /**
+   * Where along the route, in metres, the bold line of the next part starts (see mapNext.ts): where the app has you, or the place the route was left
+   * while the app is keeping it. Null for none. Only the round gives it: with none of `next`, `turn` and `guide` given (Setup, the preview, an overview)
+   * nothing of the round's own lines is drawn.
+   */
+  next?: number | null
+  /** The turn the turn card shows, by where along the route its swing starts and ends, in metres: drawn big, white with an arrowhead, so the card and the map show the same corner. Null when the card shows none. */
+  turn?: { from: number; to: number } | null
   /** The OpenStreetMap credit is shown by the screen itself (as `MapCredit`), not inside the map, where turning it would turn the credit too. */
   outsideCredit?: boolean
   /**
@@ -598,8 +760,10 @@ interface Props {
   overview?: boolean
   /** A stretch of the route to emphasise. */
   highlight?: Pt[]
-  /** Show draggable handles on the route's points, for editing. Sections are drawn on their true lines. */
+  /** Show draggable handles on the route's points, for editing, zoomed in close (see `EditHandles`). Sections are drawn on their true lines. */
   editable?: boolean
+  /** Told, while `editable`, whether the handles are on the map: false when it is zoomed out too far for them. */
+  onHandlesShown?: (shown: boolean) => void
   /** The point picked in the editor. */
   selectedPoint?: number | null
   onPointTap?: (index: number) => void
@@ -645,9 +809,12 @@ export function MapView({
   heading = null,
   outsideCredit = false,
   overview = false,
-  guide = null,
+  guide,
+  next,
+  turn,
   highlight,
   editable,
+  onHandlesShown,
   selectedPoint = null,
   onPointTap,
   onPointDrag,
@@ -720,7 +887,72 @@ export function MapView({
     })
   }, [views, overview])
   const styleOf = (side: Side): LineStyle => lineStyleFor(overview, side)
-  const arrowsAhead = useMemo(() => arrows.filter((a) => isAhead(a.routeM, cut)), [arrows, cut])
+  // The round's own lines (see mapNext.ts), worked out on the lines as drawn, so each is on the pass it belongs to. Only the round gives any of them.
+  const navigating = next !== undefined || turn !== undefined || guide !== undefined
+  const lines = useMemo(() => (navigating ? drawnStretches(views) : NO_DRAWN), [views, navigating])
+  // The bold line of the next part: where it runs moves on 10 m at a time, so between those it is the same line, handed over as it was.
+  const nextSpan = nextWindow(next, previewEnd(lines))
+  const nextFromM = nextSpan?.fromM ?? null
+  const nextToM = nextSpan?.toM ?? null
+  const nextLines = useMemo(() => {
+    if (nextFromM === null || nextToM === null) return null
+    const pieces = piecesBetween(lines, nextFromM, nextToM)
+    const casing = pieces.map((p) => p.points.map(toLatLng))
+    // Each part in its section's side colour: one line for each side, so the casing is under every one of them.
+    const bySide: Partial<Record<Side, [number, number][][]>> = {}
+    pieces.forEach((p, i) => (bySide[views[p.line].side] ??= []).push(casing[i]))
+    return { casing, bySide }
+  }, [lines, views, nextFromM, nextToM])
+  // The turn the card shows, drawn big, and its arrowhead.
+  const turnFrom = turn && Number.isFinite(turn.from) && Number.isFinite(turn.to) ? turn.from : null
+  const turnTo = turnFrom !== null && turn ? turn.to : null
+  const turnDrawn = useMemo(() => {
+    if (turnFrom === null || turnTo === null) return null
+    const pieces = turnPieces(lines, { from: turnFrom, to: turnTo })
+    const last = pieces.at(-1)?.points
+    const heading = last ? endBearing(last) : null
+    return { line: pieces.map((p) => p.points.map(toLatLng)), head: last && heading !== null ? { at: toLatLng(last[last.length - 1]), icon: turnHeadIcon(heading) } : null }
+  }, [lines, turnFrom, turnTo])
+  // The chevrons along the bold line, but not on the turn drawn big, where white on white would only be a blur. Each is the one made before for its place.
+  const chevrons = useMemo(() => {
+    if (nextFromM === null || nextToM === null) return []
+    let made = chevronsKept.get(lines)
+    if (!made) {
+      made = new Map()
+      chevronsKept.set(lines, made)
+    }
+    const kept = made
+    const onTurn = (m: number) => turnFrom !== null && turnTo !== null && m >= turnFrom - TURN_LEAD_M && m <= turnTo + TURN_LEAD_M
+    return chevronsBetween(lines, nextFromM, nextToM)
+      .filter((c) => !onTurn(c.routeM))
+      .map((c) => {
+        let chevron = kept.get(c.key)
+        if (!chevron) {
+          chevron = { key: c.key, at: toLatLng(c.pos), icon: chevronIcon(c.bearing) }
+          kept.set(c.key, chevron)
+        }
+        return chevron
+      })
+  }, [lines, nextFromM, nextToM, turnFrom, turnTo])
+  // The guide line back: its end, where the route was left, stays put while the phone, at its other end, moves. It is drawn from that end, so its
+  // dashes stay where they are along it from there, and only those by the dot change as the phone moves.
+  const guideAlong = guide && Number.isFinite(guide.along) ? guide.along : null
+  const guideEnd = useMemo(() => {
+    if (guideAlong === null) return null
+    const end = drawnPlace(lines, guideAlong)
+    return end ? toLatLng(end) : null
+  }, [lines, guideAlong])
+  const guideFromLat = guide?.from.lat
+  const guideFromLng = guide?.from.lng
+  const guideLine = useMemo(
+    () => (guideEnd && guideFromLat !== undefined && guideFromLng !== undefined ? [[guideEnd, [guideFromLat, guideFromLng] as [number, number]]] : null),
+    [guideEnd, guideFromLat, guideFromLng],
+  )
+  // The route's own arrows still to come, but for those on the bold line, which has its chevrons.
+  const arrowsAhead = useMemo(
+    () => arrows.filter((a) => isAhead(a.routeM, cut) && !(nextFromM !== null && nextToM !== null && a.routeM >= nextFromM && a.routeM < nextToM)),
+    [arrows, cut, nextFromM, nextToM],
+  )
   // What covers the bottom of the map, in pixels for a map of a given height. Null for the dot when nothing is said about it.
   const cover = useCallback((height: number) => bottomCover(height, bottomFrac, bottomPx), [bottomFrac, bottomPx])
   const coverKnown = bottomFrac !== undefined || bottomPx !== undefined
@@ -736,6 +968,11 @@ export function MapView({
   const ends = useMemo(() => (first && last ? { first: toLatLng(first), last: toLatLng(last) } : null), [first, last])
   // An out-and-back or a loop ends where it began: one label for both avoids one hiding the other.
   const endsWhereItStarts = !!first && !!last && route.points.length > 2 && haversine(first, last) < 25
+  // What the handles do, kept up to date before any of the map's effects run (one of the handles' tells whether they show).
+  const handleEvents = useRef<HandleEvents>({})
+  useLayoutEffect(() => {
+    handleEvents.current = { onTap: onPointTap, onDrag: onPointDrag, onDrop: onPointDrop, onMid: onMidTap, onShown: onHandlesShown }
+  })
   return (
     <div className="map-clip" ref={setClip}>
       <MapContainer
@@ -757,8 +994,9 @@ export function MapView({
         {/*
           The route's lines are in panes of their own, each drawn by its own renderer, so the panes' order is the stacking whatever order
           the lines came in: the emphasis, then what is behind the driver (faded), then the white casings, then the coloured lines still
-          to come. What is ahead is always on top, at full strength, even on a road that is driven twice. All of them are under the
-          overlay pane, which has the stops, marks, position and guide line, and the marker pane with the arrows and labels.
+          to come. What is ahead is always on top, at full strength, even on a road that is driven twice. Over them, on the round, are its
+          own lines (the next part, the turn and the guide back) and their marks. All of them are under the overlay pane, which has the
+          stops, marks and position, and the marker pane with the arrows and labels.
         */}
         <Pane name={LINE_PANES.highlight.name} style={{ zIndex: LINE_PANES.highlight.zIndex }}>
           {highlightLine && highlightLine.length > 1 && (
@@ -800,6 +1038,37 @@ export function MapView({
             ) : null,
           )}
         </Pane>
+        {/*
+          The round's own lines, each always there while the round gives any of them, with nothing to draw when it has none: a line added later
+          would go over those already there, and they are to stay in this order, the next part under the turn and both under the guide back.
+        */}
+        {navigating && (
+          <Pane name={LINE_PANES.next.name} style={{ zIndex: LINE_PANES.next.zIndex }}>
+            <Polyline positions={nextLines?.casing ?? NO_LINE} pathOptions={kept('next-casing', () => ({ ...LINE, ...NEXT_LINE.casing, interactive: false }))} />
+            {SIDES.map((side) => (
+              <Polyline
+                key={side}
+                positions={nextLines?.bySide[side] ?? NO_LINE}
+                pathOptions={kept(`next ${side}`, () => ({ ...LINE, color: SIDE_COLOR[side], opacity: 1, weight: NEXT_LINE.line.weight, interactive: false }))}
+              />
+            ))}
+            <Polyline positions={turnDrawn?.line ?? NO_LINE} pathOptions={kept('turn-casing', () => ({ ...LINE, ...TURN_LINE.casing, interactive: false }))} />
+            <Polyline positions={turnDrawn?.line ?? NO_LINE} pathOptions={kept('turn', () => ({ ...LINE, opacity: 1, ...TURN_LINE.line, interactive: false }))} />
+            <Polyline positions={guideLine ?? NO_LINE} pathOptions={kept('guide-casing', () => ({ ...LINE, ...GUIDE_LINE.casing, interactive: false }))} />
+            <Polyline positions={guideLine ?? NO_LINE} pathOptions={kept('guide', () => ({ ...LINE, opacity: 1, ...GUIDE_LINE.line, interactive: false }))} />
+          </Pane>
+        )}
+        {/* Their marks: the chevrons along the next part, the turn's arrowhead and the ring where the route was left, under the stops and the dot. */}
+        {navigating && <ChevronZoom />}
+        {navigating && (
+          <Pane name={NEXT_MARK_PANE.name} style={{ zIndex: NEXT_MARK_PANE.zIndex }}>
+            {chevrons.map((c) => (
+              <Marker key={c.key} position={c.at} icon={c.icon} interactive={false} keyboard={false} />
+            ))}
+            {turnDrawn?.head && <Marker position={turnDrawn.head.at} icon={turnDrawn.head.icon} interactive={false} keyboard={false} zIndexOffset={TURN_HEAD_Z} />}
+            {guideEnd && <Marker position={guideEnd} icon={guideEndIcon()} interactive={false} keyboard={false} zIndexOffset={GUIDE_END_Z} />}
+          </Pane>
+        )}
         {/* The apartment blocks, over the lines and under the stops' circles and the driver's dot (see `BLOCK_PANE`). */}
         <Pane name={BLOCK_PANE.name} style={{ zIndex: BLOCK_PANE.zIndex }}>
           {route.stops.map((s, i) =>
@@ -826,13 +1095,6 @@ export function MapView({
             <CircleMarker center={ends.last} radius={endsWhereItStarts ? 5 : 8} pathOptions={kept('end', () => ({ color: '#fff', weight: 3, fillColor: '#1c1c1e', fillOpacity: 1, interactive: false }))} />
             {!endsWhereItStarts && <Marker position={ends.first} icon={tagIcon('pin', 'Start', 'top')} interactive={false} keyboard={false} zIndexOffset={1100} />}
             <Marker position={ends.last} icon={tagIcon('pin', endsWhereItStarts ? 'Start & End' : 'End', 'top')} interactive={false} keyboard={false} zIndexOffset={1100} />
-          </>
-        )}
-        {guide && (
-          <>
-            <Polyline positions={[toLatLng(guide.from), toLatLng(guide.to)]} pathOptions={{ ...LINE, color: '#fff', weight: 8, opacity: 0.9, interactive: false }} />
-            <Polyline positions={[toLatLng(guide.from), toLatLng(guide.to)]} pathOptions={{ ...LINE, color: '#d97706', weight: 4, dashArray: '2 9', interactive: false }} />
-            <CircleMarker center={toLatLng(guide.to)} radius={8} pathOptions={{ color: '#fff', weight: 3, fillColor: '#d97706', fillOpacity: 1, interactive: false }} />
           </>
         )}
         {marks?.map((m, i) => (
@@ -895,9 +1157,7 @@ export function MapView({
           </>
         )}
         {playback && <PlaybackMarker {...playback} />}
-        {editable && (
-          <EditHandles points={route.points} selected={selectedPoint} onTap={onPointTap} onDrag={onPointDrag} onDrop={onPointDrop} onMid={onMidTap} />
-        )}
+        {editable && <EditHandles points={route.points} selected={selectedPoint} events={handleEvents} />}
         <MapEvents onTap={onTap} onMoveStart={onMoveStart} />
         <UserMoves input={input} onUserMove={onUserMove} />
         {opensOnDefault && <FitRegion cover={cover} street={street} />}

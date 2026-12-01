@@ -12,7 +12,7 @@ const when = (ms: number) => new Date(ms).toLocaleString(undefined, { day: 'nume
 
 /**
  * The drives kept with Record this round (in the round's menu), each to save as a file: JSON, which has the route in it and can be played through
- * the tracker again, or GPX, for a map. They stay on this phone until saved or deleted here.
+ * the tracker again, or GPX, for a map. They stay on this phone until saved or deleted here. Nothing shows until a drive has been kept.
  */
 export function DriveLogPanel() {
   const [drives, setDrives] = useState<Kept[] | null>(null)
@@ -44,7 +44,8 @@ export function DriveLogPanel() {
     setDrives(await listDrives())
   }
 
-  if (drives === null) return null
+  // With none kept there is nothing here to do, so it takes no room in Setup.
+  if (drives === null || drives.length === 0) return null
   return (
     <div className="group">
       <div className="row">
@@ -53,11 +54,7 @@ export function DriveLogPanel() {
         </span>
         <div className="grow">
           <div className="title">Recorded Drives</div>
-          <div className="sub">
-            {drives.length
-              ? `${drives.length} kept on this phone. Save one as a file to replay it.`
-              : 'None yet. Turn on Record this round in the round’s menu to keep the GPS of a drive here.'}
-          </div>
+          <div className="sub">{drives.length} kept on this phone. Save one as a file to replay it.</div>
         </div>
       </div>
       {drives.slice(0, SHOWN).map((d) => (
@@ -77,11 +74,9 @@ export function DriveLogPanel() {
         </div>
       ))}
       {status && <p className="footnote">{status}</p>}
-      {drives.length > 0 && (
-        <button className="btn plain danger block" onClick={() => void remove()}>
-          Delete Recorded Drives
-        </button>
-      )}
+      <button className="btn plain danger block" onClick={() => void remove()}>
+        Delete Recorded Drives
+      </button>
       {dialog}
     </div>
   )

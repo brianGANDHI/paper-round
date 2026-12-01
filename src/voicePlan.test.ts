@@ -406,34 +406,56 @@ describe('an apartment block on a street driven out and back', () => {
     'both going up and transit coming back': sides([0, 'both'], [3, 'transit']),
   }
 
-  it('is told of on each pass, with the side it is on as that pass goes by it, as the app cannot tell which pass it was thrown on', () => {
+  it('is told of on each pass its side is thrown, with the side it is on as that pass goes by it, and on no other', () => {
+    const up = { along: 110, text: 'Apartment block, Lakeside Apartments, 12 papers, starboard.' }
+    const back = { along: 410, text: 'Apartment block, Lakeside Apartments, 12 papers, port.' }
+    const expected: Record<string, { passes: [string, number][]; said: { along: number; text: string }[] }> = {
+      // Both sides thrown both ways, both passes alert (the round counts the second done once the first is driven past: see blockPasses.ts).
+      'both both ways': { passes: [['blk', 150], ['blk#2', 450]], said: [up, back] },
+      // Thrown left both ways, it is on the right going up, which is not thrown, and on the left coming back, which is.
+      'left both ways': { passes: [['blk#2', 450]], said: [back] },
+      // Nothing is thrown coming back.
+      'both going up and transit coming back': { passes: [['blk', 150]], said: [up] },
+    }
     for (const [plan, changes] of Object.entries(plans)) {
       const route: Route = { points: outAndBack, sideChanges: changes, stops: [flats(150)] }
       const occs = alertable(route, occurrences(route))
-      expect(occs.map((o) => [o.key, Math.round(o.at)]), plan).toEqual([
-        ['blk', 150],
-        ['blk#2', 450],
-      ])
+      expect(occs.map((o) => [o.key, Math.round(o.at)]), plan).toEqual(expected[plan].passes)
       const run = drive(route)
-      expect(run.cameUp.map((c) => c.key), plan).toEqual(['blk', 'blk#2'])
-      expect(run.said, plan).toEqual([
-        { along: 110, text: 'Apartment block, Lakeside Apartments, 12 papers, starboard.' },
-        { along: 410, text: 'Apartment block, Lakeside Apartments, 12 papers, port.' },
-      ])
+      expect(run.cameUp.map((c) => c.key), plan).toEqual(expected[plan].passes.map(([key]) => key))
+      expect(run.said, plan).toEqual(expected[plan].said)
     }
   })
 
-  it('is told of once at the turn-round, where one pass goes by it on both legs', () => {
+  it('is told of once at the turn-round, where one pass goes by it on both legs, on the leg its side is thrown', () => {
     for (const [plan, changes] of Object.entries(plans)) {
       const route: Route = { points: outAndBack, sideChanges: changes, stops: [flats(290)] }
       const [o, ...more] = occurrences(route)
       expect(more, plan).toEqual([])
       expect(o.alt).toBeDefined()
-      expect(alertable(route, [o])).toEqual([o])
+      const [pass, ...others] = alertable(route, [o])
+      expect(others, plan).toEqual([])
+      // Thrown left both ways, its side is thrown only coming back, so its alert is on that leg.
+      expect(pass.idx, plan).toBe(plan === 'left both ways' ? o.alt : o.idx)
       const run = drive(route)
       expect(run.cameUp.map((c) => c.key), plan).toEqual(['blk'])
       expect(run.said, plan).toHaveLength(1)
+      expect(run.said[0].text, plan).toMatch(plan === 'left both ways' ? /, port\.$/ : /, starboard\.$/)
     }
+  })
+
+  it('is told of on its first pass anyway, with its own side, when no pass throws its side, and on no other', () => {
+    // 15 m west of the road it is on the left going up and on the right coming back: thrown right going up and left coming back, its side
+    // is thrown on neither pass.
+    const west: Stop = { ...flats(150), ...spot(-15, 150) }
+    const route: Route = { points: outAndBack, sideChanges: sides([0, 'right'], [3, 'left']), stops: [west] }
+    const all = occurrences(route)
+    expect(all.map((o) => o.key)).toEqual(['blk', 'blk#2'])
+    expect(alertable(route, all).map((o) => o.key)).toEqual(['blk'])
+    const run = drive(route)
+    expect(run.cameUp.map((c) => c.key)).toEqual(['blk'])
+    // Said as it comes up, with the side it is on, though that side is not thrown: there is no stretch for its words to wait for.
+    expect(run.said).toEqual([{ along: 110, text: 'Apartment block, Lakeside Apartments, 12 papers, port.' }])
   })
 })
 

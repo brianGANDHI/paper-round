@@ -303,7 +303,7 @@ export function normalizeLibrary(raw: unknown): Library | null {
       id,
       name: cleanName(typeof r.name === 'string' ? r.name : '') || DEFAULT_NAME,
       route: normalizeRoute(r.route),
-      // The bundles dropped or missed are read like the stops done, and kept only while they are among them. What a change of side made
+      // The bundles dropped or missed, and the apartment blocks driven past, are read like the stops done, and kept only while they are among them. What a change of side made
       // of the passes at the head of a court is read back too (a round saved before it was kept has none): see `RoundState.courtLegs`.
       round: withCourtLegs(
         reconcile({
@@ -312,6 +312,7 @@ export function normalizeLibrary(raw: unknown): Library | null {
           ...(typeof startM === 'number' && Number.isFinite(startM) && startM >= 0 ? { startM } : {}),
           dropped: r.round?.dropped,
           missed: r.round?.missed,
+          passedBlocks: r.round?.passedBlocks,
         }),
         normalizeCourtLegs(r.round?.courtLegs),
       ),

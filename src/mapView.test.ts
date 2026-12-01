@@ -3,7 +3,8 @@ import type { DivIcon } from 'leaflet'
 import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { lineStyle } from './colors'
+import { GUIDE_COLOR, GUIDE_LINE, LINE_PANES, NAV_DARK, NEXT_LINE, NEXT_MARK_PANE, SIDE_COLOR, TURN_LINE, lineStyle } from './colors'
+import { PASS_OFFSET_M } from './passes'
 import type { Pt, Route } from './types'
 
 /*
@@ -124,5 +125,114 @@ describe("the round's map", () => {
     const port = lineStyle('left')
     const transit = lineStyle('transit')
     expect(weights(made)).toEqual(new Set([port.casing.weight, port.line.weight, transit.casing.weight, transit.line.weight]))
+  })
+})
+
+/** The map as the round draws it, with these of its props. */
+function drawRound(extra: Record<string, unknown>, route: Route = ROUTE): Map<string, Record<string, unknown>[]> {
+  parts.made.length = 0
+  renderToStaticMarkup(createElement(MapView, { route, position: null, outsideCredit: true, ...extra }))
+  const byKind = new Map<string, Record<string, unknown>[]>()
+  for (const { kind, props } of parts.made) byKind.set(kind, [...(byKind.get(kind) ?? []), props])
+  return byKind
+}
+
+type Line = { positions: [number, number][] | [number, number][][]; pathOptions: { color?: string; weight?: number } }
+/** The lines drawn in this colour and weight. */
+const linesOf = (made: Map<string, Record<string, unknown>[]>, color: string, weight: number): Line[] =>
+  ((made.get('Polyline') ?? []) as unknown as Line[]).filter((l) => l.pathOptions.color === color && l.pathOptions.weight === weight)
+/** The one line drawn in this colour and weight, as its parts (a line of the round's own is one line of several parts). */
+function partsOf(made: Map<string, Record<string, unknown>[]>, color: string, weight: number): [number, number][][] {
+  const lines = linesOf(made, color, weight)
+  expect(lines).toHaveLength(1)
+  return lines[0].positions as [number, number][][]
+}
+/** The markers with this class, where they are. */
+const marked = (made: Map<string, Record<string, unknown>[]>, name: string): [number, number][] =>
+  (made.get('Marker') ?? []).filter((props) => (props.icon as DivIcon | undefined)?.options.className === name).map((props) => props.position as [number, number])
+/** How far north of where ROUTE starts a point is, in metres, and how far east, as the app measures along the route (on its sphere, not 111,320 m a degree). */
+const M_PER_DEG = (6371000 * Math.PI) / 180
+const northOf = ([lat]: [number, number]) => (lat - LAT) * M_PER_DEG
+const eastOf = ([lat, lng]: [number, number]) => (lng - 150) * M_PER_DEG * Math.cos((lat * Math.PI) / 180)
+const panes = (made: Map<string, Record<string, unknown>[]>) => (made.get('Pane') ?? []).map((props) => props.name)
+/** Where along ROUTE, in metres, the port side gives way to transit: a hair short of 600, as ROUTE is laid out at 111,320 m a degree. */
+const TO_TRANSIT = Math.round(northOf([north(600).lat, 150]))
+
+describe("the round's own lines", () => {
+  it('are not drawn at all on a map not given them, as in Setup, the preview and an overview', () => {
+    for (const made of [draw(), draw(true)]) {
+      expect(panes(made)).not.toContain(LINE_PANES.next.name)
+      expect(panes(made)).not.toContain(NEXT_MARK_PANE.name)
+      expect(linesOf(made, NAV_DARK, NEXT_LINE.casing.weight)).toEqual([])
+      for (const name of ['next-chevron', 'turn-head', 'guide-end']) expect(marked(made, name)).toEqual([])
+    }
+  })
+
+  it("draws the next 300 m bold, in each part's side colour, with chevrons every 30 m in place of the arrows there", () => {
+    const made = drawRound({ next: 455, drivenM: 455 })
+    expect(panes(made)).toEqual(expect.arrayContaining([LINE_PANES.next.name, NEXT_MARK_PANE.name]))
+    // From 450 m to 750 m: 150 m of the port side, then 150 m of transit.
+    const casing = partsOf(made, NAV_DARK, NEXT_LINE.casing.weight)
+    expect(casing.map((part) => [Math.round(northOf(part[0])), Math.round(northOf(part.at(-1)!))])).toEqual([
+      [450, TO_TRANSIT],
+      [TO_TRANSIT, 750],
+    ])
+    expect(partsOf(made, SIDE_COLOR.left, NEXT_LINE.line.weight)).toEqual([casing[0]])
+    expect(partsOf(made, SIDE_COLOR.transit, NEXT_LINE.line.weight)).toEqual([casing[1]])
+    // The other sides' lines are there with nothing in them, so the lines stay in their order when they have something.
+    expect(partsOf(made, SIDE_COLOR.both, NEXT_LINE.line.weight)).toEqual([])
+    expect(partsOf(made, SIDE_COLOR.right, NEXT_LINE.line.weight)).toEqual([])
+    expect(marked(made, 'next-chevron').map((at) => Math.round(northOf(at)))).toEqual([450, 480, 510, 540, 570, 600, 630, 660, 690, 720])
+    // The arrows at 525 m and 675 m are on it, and left off; those past it stay.
+    expect(arrows(made)).toEqual(['arrow transit', 'arrow transit', 'arrow transit'])
+  })
+
+  it('draws none of it with nowhere to start, but keeps its lines, empty, and every arrow still to come', () => {
+    const made = drawRound({ next: null, drivenM: 455 })
+    expect(panes(made)).toEqual(expect.arrayContaining([LINE_PANES.next.name, NEXT_MARK_PANE.name]))
+    expect(partsOf(made, NAV_DARK, NEXT_LINE.casing.weight)).toEqual([])
+    expect(marked(made, 'next-chevron')).toEqual([])
+    expect(arrows(made)).toEqual(['arrow', 'arrow transit', 'arrow transit', 'arrow transit', 'arrow transit'])
+  })
+
+  it('draws the turn the card shows big, white with an arrowhead at its end, from 30 m before it to 30 m after, with no chevrons on it', () => {
+    const made = drawRound({ next: 455, turn: { from: 590, to: 610 } })
+    const line = partsOf(made, TURN_LINE.line.color!, TURN_LINE.line.weight)
+    expect(partsOf(made, NAV_DARK, TURN_LINE.casing.weight)).toEqual(line)
+    expect(line.map((part) => [Math.round(northOf(part[0])), Math.round(northOf(part.at(-1)!))])).toEqual([
+      [560, TO_TRANSIT],
+      [TO_TRANSIT, 640],
+    ])
+    expect(marked(made, 'turn-head').map((at) => Math.round(northOf(at)))).toEqual([640])
+    expect(marked(made, 'next-chevron').map((at) => Math.round(northOf(at)))).toEqual([450, 480, 510, 540, 660, 690, 720])
+    // None without the turn.
+    const none = drawRound({ next: 455, turn: null })
+    expect(partsOf(none, TURN_LINE.line.color!, TURN_LINE.line.weight)).toEqual([])
+    expect(marked(none, 'turn-head')).toEqual([])
+  })
+
+  it('draws the guide back bold, in amber dashes, from the place left on the pass drawn for it to the phone, with a ring there', () => {
+    // Up a street and back down it: the way back is drawn 12 m to its side, to the west.
+    const outAndBack: Route = {
+      points: [...[0, 200, 400].map(north), north(200), north(0)],
+      sideChanges: [
+        { idx: 0, side: 'left' },
+        { idx: 2, side: 'right' },
+      ],
+      stops: [],
+    }
+    const phone = { lat: north(200).lat, lng: 150.001 }
+    const made = drawRound({ next: 600, guide: { from: phone, along: 600 } }, outAndBack)
+    const [guide] = partsOf(made, GUIDE_COLOR, GUIDE_LINE.line.weight)
+    expect(partsOf(made, NAV_DARK, GUIDE_LINE.casing.weight)).toEqual([guide])
+    // From the place left, so its dashes stay put there as the phone, at the other end, moves.
+    expect(guide[1]).toEqual([phone.lat, phone.lng])
+    // 600 m along is 200 m back down from the top.
+    expect(northOf(guide[0])).toBeCloseTo(2 * northOf([north(400).lat, 150]) - 600, 1)
+    expect(eastOf(guide[0])).toBeCloseTo(-PASS_OFFSET_M, 0)
+    expect(marked(made, 'guide-end')).toEqual([guide[0]])
+    // Dashed on a solid casing, so it is not taken for a street of the route.
+    expect(linesOf(made, GUIDE_COLOR, GUIDE_LINE.line.weight)[0].pathOptions).toHaveProperty('dashArray', GUIDE_LINE.line.dashArray)
+    expect(linesOf(made, NAV_DARK, GUIDE_LINE.casing.weight)[0].pathOptions).not.toHaveProperty('dashArray')
   })
 })

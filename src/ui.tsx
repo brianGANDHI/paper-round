@@ -1,5 +1,6 @@
-import { useRef, type ReactNode } from 'react'
+import { useRef, type ReactNode, type Ref } from 'react'
 import { Icon } from './Icon'
+import { nextSheetSize, SHEET_SIZES, SWIPE_PX, tapGrows, type SheetSize } from './setupView'
 
 interface SegmentedProps<T extends string> {
   value: T
@@ -37,28 +38,41 @@ export function Segmented<T extends string>({ value, options, onChange, label, t
 }
 
 interface SheetProps {
-  expanded: boolean
-  onExpandedChange: (expanded: boolean) => void
-  /** Shorter by default, to leave more of the map visible while editing it. */
+  /** How tall it is: just the grabber and the header (`peek`), medium (`half`) or tall (`full`). */
+  size: SheetSize
+  onSizeChange: (size: SheetSize) => void
+  /** The sizes it can be, smallest first: all three unless said. */
+  sizes?: readonly SheetSize[]
+  /** A swipe up or down on the header moves the sheet too, as on the grabber. A tap there is left to the header's own buttons. */
+  dragHeader?: boolean
+  /** Shorter at its medium size, to leave more of the map visible while editing it. */
   compact?: boolean
-  /** Stays put while the body scrolls. */
+  /** Stays put while the body scrolls, and is all that shows of the sheet besides the grabber when it is at `peek`. */
   header?: ReactNode
+  /** The sheet itself, for measuring how much of the map it covers. */
+  sheetRef?: Ref<HTMLElement>
   children: ReactNode
 }
 
-/** How far the grabber must be dragged, in px, to count as a swipe rather than a tap. */
-const SWIPE_PX = 24
-
-/** A bottom sheet over the map. Swipe or tap the grabber to switch between medium and tall. */
-export function Sheet({ expanded, onExpandedChange, compact, header, children }: SheetProps) {
+/**
+ * A bottom sheet over the map. Swipe the grabber (or, with `dragHeader`, the header) up or down to go one size up or down, or tap the grabber:
+ * from the smallest size that is one size up, and from any other one down (see `nextSheetSize`). At `peek` the body is hidden but kept, so
+ * what is typed in it stays.
+ */
+export function Sheet({ size, onSizeChange, sizes = SHEET_SIZES, dragHeader = false, compact, header, sheetRef, children }: SheetProps) {
   const startY = useRef<number | null>(null)
+  const headY = useRef<number | null>(null)
+  /** The last touch of the header was a swipe, so a click that comes of it is not a tap on one of its buttons. */
+  const swiped = useRef(false)
+  const grows = tapGrows(size, sizes)
+  const tap = () => onSizeChange(nextSheetSize(size, 0, sizes))
 
   return (
-    <section className={`sheet${compact ? ' compact' : ''}${expanded ? ' expanded' : ''}`}>
+    <section ref={sheetRef} className={`sheet${compact ? ' compact' : ''}${size === 'full' ? ' expanded' : ''}${size === 'peek' ? ' peek' : ''}`}>
       <button
         className="sheet-grab"
-        aria-label={expanded ? 'Show less' : 'Show more'}
-        aria-expanded={expanded}
+        aria-label={grows ? 'Show more' : 'Show less'}
+        aria-expanded={!grows}
         onPointerDown={(e) => {
           startY.current = e.clientY
           e.currentTarget.setPointerCapture(e.pointerId)
@@ -66,21 +80,50 @@ export function Sheet({ expanded, onExpandedChange, compact, header, children }:
         onPointerUp={(e) => {
           const dy = e.clientY - (startY.current ?? e.clientY)
           startY.current = null
-          if (dy < -SWIPE_PX) onExpandedChange(true)
-          else if (dy > SWIPE_PX) onExpandedChange(false)
-          else onExpandedChange(!expanded)
+          onSizeChange(nextSheetSize(size, dy, sizes))
         }}
         onPointerCancel={() => {
           startY.current = null
         }}
         // Pointer taps are handled above; a click with no pointer is the keyboard.
         onClick={(e) => {
-          if (e.detail === 0) onExpandedChange(!expanded)
+          if (e.detail === 0) tap()
         }}
       >
         <span />
       </button>
-      {header && <div className="sheet-head">{header}</div>}
+      {header &&
+        (dragHeader ? (
+          <div
+            className="sheet-head drag"
+            onPointerDown={(e) => {
+              headY.current = e.clientY
+              swiped.current = false
+            }}
+            onPointerUp={(e) => {
+              if (headY.current === null) return
+              const dy = e.clientY - headY.current
+              headY.current = null
+              // Anything shorter is a tap, for the button under it.
+              if (Math.abs(dy) <= SWIPE_PX) return
+              swiped.current = true
+              onSizeChange(nextSheetSize(size, dy, sizes))
+            }}
+            onPointerCancel={() => {
+              headY.current = null
+            }}
+            onClickCapture={(e) => {
+              if (!swiped.current) return
+              swiped.current = false
+              e.preventDefault()
+              e.stopPropagation()
+            }}
+          >
+            {header}
+          </div>
+        ) : (
+          <div className="sheet-head">{header}</div>
+        ))}
       <div className="sheet-body">{children}</div>
     </section>
   )

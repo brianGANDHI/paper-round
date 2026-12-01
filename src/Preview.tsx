@@ -211,7 +211,7 @@ export function Preview({ route, sections, streets, reachM, from, speed: firstSp
     saidSide.current = side
     say(sideWords(side), { stale: () => sideNow.current !== side })
   }, [voice, side])
-  useEffect(() => () => stopSpeaking(), [])
+  useEffect(() => () => void stopSpeaking(), [])
 
   const changeVoice = () => {
     if (!voice) unlockSpeech()

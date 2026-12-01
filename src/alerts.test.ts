@@ -19,6 +19,7 @@ import {
   isGoneBy,
   isOffRoute,
   keepAlertsAhead,
+  keepUnthrownAhead,
   legsOnResume,
   offRouteNote,
   onlyInTransit,
@@ -46,6 +47,11 @@ import {
   stopQuietReasons,
   stopRoadSides,
   stopsWithoutSide,
+  quietable,
+  quietByThrow,
+  unthrownBlockIds,
+  unthrownBlocks,
+  unthrownNote,
   voiceable,
   zoneExit,
   type QuietReason,
@@ -304,6 +310,12 @@ describe('telling the driver about houses with no side', () => {
     expect(sideNote(0)).toBe('')
     expect(sideNote(1)).toMatch(/Set side on it/)
     expect(sideNote(3)).toMatch(/3 of them/)
+  })
+
+  it('says which of them it means when one of several added has no side, not "it"', () => {
+    expect(sideNote(1, 1)).toBe("Which side of the road it is on couldn't be told, so tap Set side on it in the list.")
+    expect(sideNote(1, 4)).toBe("Which side of the road 1 of them is on couldn't be told, so tap Set side on it in the list.")
+    expect(sideNote(2, 4)).toBe("Which side of the road 2 of them are on couldn't be told, so tap Set side on each in the list.")
   })
 })
 
@@ -1668,10 +1680,30 @@ describe('when the voice may name a no-throw house', () => {
     for (const thrownNow of ['left', 'right', 'both', 'transit'] as const) expect(may([far], 'f', thrownNow, 'left')).toBe(true)
   })
 
-  it('is for a bundle drop, a special request and an apartment block, on any side and on transit', () => {
-    for (const type of ['bundle', 'request', 'block'] as const) {
+  it('is for a bundle drop and a special request, on any side and on transit', () => {
+    for (const type of ['bundle', 'request'] as const) {
       const other = stop('x', 0.0002, { type })
       for (const thrownNow of ['left', 'right', 'both', 'transit'] as const) expect(may([other], 'x', thrownNow), `${type} ${thrownNow}`).toBe(true)
+    }
+  })
+
+  it('waits for the side of an apartment block, as for a house, as its papers are thrown from that side', () => {
+    const flats = stop('x', 0.0002, { type: 'block', qty: 2 })
+    expect(may([flats], 'x', 'right')).toBe(true)
+    expect(may([flats], 'x', 'both')).toBe(true)
+    expect(may([flats], 'x', 'left')).toBe(false)
+    expect(may([flats], 'x', 'transit')).toBe(false)
+    // One on the line of the road has no side, so it is said wherever something is thrown, and not on transit.
+    const online = stop('o', 0, { type: 'block', qty: 2 })
+    for (const thrownNow of ['left', 'right', 'both'] as const) expect(may([online], 'o', thrownNow, 'left'), thrownNow).toBe(true)
+    expect(may([online], 'o', 'transit', 'left')).toBe(false)
+  })
+
+  it('says at once an apartment block on no side thrown, which alerts on its first pass anyway with no stretch to wait for', () => {
+    // On the right of a road thrown to the left all the way, and on a road that is all transit.
+    const flats = stop('x', 0.0002, { type: 'block', qty: 2 })
+    for (const side of ['left', 'transit'] as const) {
+      for (const thrownNow of ['left', 'right', 'both', 'transit'] as const) expect(may([flats], 'x', thrownNow, side), `${side} ${thrownNow}`).toBe(true)
     }
   })
 
@@ -1790,11 +1822,14 @@ describe('an apartment block', () => {
     const flats = (extra: Partial<Stop> = {}): Stop => ({ id: 'b', type: 'block', pathIdx: 0, lat: 51.0045, lng: 0.0002, qty: 12, ...extra })
     const r = (side: Side, stops: Stop[]): Route => ({ points: north, sideChanges: [{ idx: 0, side }], stops })
 
-    it('is never quiet, on whichever side is thrown and on transit', () => {
+    it('passed once, alerts on whichever side is thrown and on transit, as its one pass is its first, and is never a quiet house', () => {
+      // On the right of the road: thrown left, or transit, its side is not thrown, but it alerts on its first pass anyway.
+      const why = { left: 'otherSide', right: null, both: null, transit: 'transit' } as const
       for (const side of ['left', 'right', 'both', 'transit'] as const) {
         const route = r(side, [flats()])
         expect(alertable(route, occurrences(route)).map((o) => o.stop.id), side).toEqual(['b'])
-        expect(stopQuietReasons(route, occurrences(route), 'b')).toEqual([null])
+        expect(stopQuietReasons(route, occurrences(route), 'b'), side).toEqual([why[side]])
+        expect(unthrownBlockIds(route, occurrences(route)), side).toEqual(new Set(why[side] ? ['b'] : []))
         expect(quietNoThrows(route)).toBe(0)
         expect(quietHouseIds(route, occurrences(route)).size).toBe(0)
       }
@@ -2022,11 +2057,21 @@ describe('a house at the turn-round of a court', () => {
       expect(alertable(tip, [nearly])).toEqual([nearly])
     })
 
-    it('is not done for a bundle drop, a special request or an apartment block, which are never quiet', () => {
-      for (const type of ['bundle', 'request', 'block'] as const) {
+    it('is not done for a bundle drop or a special request, which are never quiet', () => {
+      for (const type of ['bundle', 'request'] as const) {
         const r = court(heads['the U-turn shape'], 'right', [house('S', 12, 290, { type, qty: 3 })])
         expect(alertable(r, occurrences(r)), type).toEqual(occurrences(r))
       }
+    })
+
+    it('is done for an apartment block as for a house, as its papers are thrown on the leg its side is thrown', () => {
+      // Thrown right both ways, the stop on the east is on the right going in, though nearest the way back of the U-turn the app draws.
+      const asHouse = court(heads['the U-turn shape'], 'right', [house('S', 12, 290)])
+      const asBlock = court(heads['the U-turn shape'], 'right', [house('S', 12, 290, { type: 'block', qty: 3 })])
+      const legs = (r: Route) => alertable(r, occurrences(r)).map((o) => [o.key, o.idx, Math.round(o.at)])
+      expect(legs(asBlock)).toEqual(legs(asHouse))
+      expect(alertable(asBlock, occurrences(asBlock))[0].idx).toBe(occurrences(asBlock)[0].alt)
+      expect(stopRoadSides(asBlock, occurrences(asBlock), 'S')).toEqual(['right'])
     })
 
     it('keeps the passes in route order', () => {
@@ -2196,11 +2241,31 @@ describe('a house at the turn-round of a court', () => {
       expect(keepAlertsAhead(after, all, now, now, 302, radius)).toEqual({ occs: now, done: [] })
     })
 
-    it('never leaves out a bundle drop, a special request or an apartment block, which are never quiet', () => {
-      for (const type of ['bundle', 'request', 'block'] as const) {
+    it('never leaves out a bundle drop or a special request, which are never quiet', () => {
+      for (const type of ['bundle', 'request'] as const) {
         const { after, all, now } = change('right', 'right', [{ ...e285, type }])
         expect(now[0].alt, type).toBeDefined()
         expect(keepAlertsAhead(after, all, [], now, 300, radius), type).toEqual({ occs: now, done: ['E'] })
+      }
+    })
+
+    it('leaves out and keeps ahead an apartment block as it does a house, as its papers are thrown on the leg its side is thrown', () => {
+      const legs = (o: { occs: Occurrence[]; done: string[] }) => ({ occs: o.occs.map((x) => [x.key, x.idx, Math.round(x.at)]), done: o.done })
+      for (const [from, to] of [
+        ['right', 'right'],
+        ['right', 'left'],
+        ['right', 'both'],
+        ['left', 'right'],
+      ] as const) {
+        for (const stop of [w285, e285]) {
+          const asHouse = change(from, to, [stop])
+          const asBlock = change(from, to, [{ ...stop, type: 'block', qty: 2 }])
+          for (const along of [0, 290, 300, 310]) {
+            expect(legs(keepAlertsAhead(asBlock.after, asBlock.all, asBlock.was, asBlock.now, along, radius)), `${stop.id} ${from} to ${to} at ${along}`).toEqual(
+              legs(keepAlertsAhead(asHouse.after, asHouse.all, asHouse.was, asHouse.now, along, radius)),
+            )
+          }
+        }
       }
     })
 
@@ -2361,8 +2426,8 @@ describe('a house at the turn-round of a court', () => {
         expect(resumedLegs(left.after, left.all, left.now, normalizeCourtLegs(JSON.parse('{"E":"out","W#2":"ahead","__proto__":"out"}')), radius)).toBe(left.now)
       })
 
-      it('never leaves out or moves a bundle drop, a special request or an apartment block, nor a stop met by where the driver is', () => {
-        for (const type of ['bundle', 'request', 'block'] as const) {
+      it('never leaves out or moves a bundle drop or a special request, nor a stop met by where the driver is', () => {
+        for (const type of ['bundle', 'request'] as const) {
           const { after, all, now } = change('right', 'left', [{ ...w285, type }])
           expect(resumedLegs(after, all, now, { W: 'out' }, radius), type).toBe(now)
           expect(resumedLegs(after, all, now, { W: 'ahead' }, radius), type).toBe(now)
@@ -2371,6 +2436,20 @@ describe('a house at the turn-round of a court', () => {
         const { after, all, now } = change('right', 'left', [far])
         expect(byPosition(now[0], radius)).toBe(true)
         expect(resumedLegs(after, all, now, { F: 'out' }, radius)).toBe(now)
+      })
+
+      it('puts an apartment block back as it does a house: left out, or kept on the leg ahead', () => {
+        const legs = (occs: Occurrence[]) => occs.map((x) => [x.key, x.idx, Math.round(x.at)])
+        for (const [to, mark] of [
+          ['left', 'out'],
+          ['both', 'ahead'],
+        ] as const) {
+          const asHouse = change('right', to, [w285])
+          const asBlock = change('right', to, [{ ...w285, type: 'block', qty: 2 }])
+          const block = resumedLegs(asBlock.after, asBlock.all, asBlock.now, { W: mark }, radius)
+          expect(block, to).not.toBe(asBlock.now)
+          expect(legs(block), to).toEqual(legs(resumedLegs(asHouse.after, asHouse.all, asHouse.now, { W: mark }, radius)))
+        }
       })
 
       it('brings a house left out back on the leg ahead when the side is then changed back, as without the screen being left', () => {
@@ -2498,8 +2577,16 @@ describe('a house at the turn-round of a court', () => {
           for (const along of [1800, 2100]) expect(legsOnResume(both, bothAll, bothNow, none, along, radius), `${along}`).toBe(bothNow)
         })
 
-        it('never moves a bundle drop, a special request or an apartment block, nor a stop met by where the driver is', () => {
-          for (const type of ['bundle', 'request', 'block'] as const) {
+        it('moves an apartment block as it does a house, onto the leg ahead where its side is thrown', () => {
+          const asHouse = change('both', 'both', [w285])
+          const asBlock = change('both', 'both', [{ ...w285, type: 'block', qty: 2 }])
+          const moved = legsOnResume(asBlock.after, asBlock.all, asBlock.now, none, 300, radius)
+          expect(moved).not.toBe(asBlock.now)
+          expect(moved.map((o) => [o.key, o.idx, Math.round(o.at)])).toEqual(legsOnResume(asHouse.after, asHouse.all, asHouse.now, none, 300, radius).map((o) => [o.key, o.idx, Math.round(o.at)]))
+        })
+
+        it('never moves a bundle drop or a special request, nor a stop met by where the driver is', () => {
+          for (const type of ['bundle', 'request'] as const) {
             const { after, all, now } = change('both', 'both', [{ ...w285, type }])
             expect(now[0].alt, type).toBeDefined()
             expect(legsOnResume(after, all, now, none, 300, radius), type).toBe(now)
@@ -2557,5 +2644,244 @@ describe('an alert met by where the driver is though its stop is beside the rout
   it('does not change where a no-throw row goes: a bundle alone, as ever', () => {
     const route = { points: [north(0), north(1000)], sideChanges: [{ idx: 0, side: 'both' as Side }] }
     expect(houseRow(route, [pass], [pass], new Set(), placed, zone)).toEqual([placed])
+  })
+})
+
+describe('an apartment block, told of only where its side is thrown', () => {
+  // Up a street 600 m and straight back down it. The block is 15 m east: on the right going up and on the left coming back.
+  const outAndBack = [0, 200, 400, 600, 400, 200, 0].map((y) => spot(0, y))
+  const flats = (extra: Partial<Stop> = {}): Stop => ({ id: 'k', type: 'block', pathIdx: 0, ...spot(15, 300), qty: 2, ...extra })
+  /** Going up (segments 0 to 2) thrown `up`, and coming back (3 to 5) thrown `back`. */
+  const street = (up: Side, back: Side, stops: Stop[] = [flats()]): Route => ({ points: outAndBack, sideChanges: [{ idx: 0, side: up }, { idx: 3, side: back }], stops })
+  const keys = (r: Route, reach?: number) => alertable(r, occurrences(r), reach).map((o) => o.key)
+
+  it('is the kind of stop that is quiet where its side is not thrown, as a no-throw house is, and no other is', () => {
+    expect(quietable('nothrow')).toBe(true)
+    expect(quietable('block')).toBe(true)
+    expect(quietable('bundle')).toBe(false)
+    expect(quietable('request')).toBe(false)
+  })
+
+  it('alerts on a pass where its side is thrown, or both are, and not where only the other side is or on transit', () => {
+    expect(keys(street('right', 'left'))).toEqual(['k', 'k#2'])
+    expect(keys(street('both', 'both'))).toEqual(['k', 'k#2'])
+    expect(keys(street('right', 'right'))).toEqual(['k'])
+    expect(keys(street('left', 'left'))).toEqual(['k#2'])
+    expect(keys(street('both', 'transit'))).toEqual(['k'])
+    expect(keys(street('transit', 'both'))).toEqual(['k#2'])
+    const r = street('right', 'right')
+    expect(stopQuietReasons(r, occurrences(r), 'k')).toEqual([null, 'otherSide'])
+    expect(quietReason(r, occurrences(r), occurrences(r)[1])).toBe('otherSide')
+  })
+
+  it('goes by a side picked by hand, which swaps on the pass the other way', () => {
+    // Picked as the left going up, so the right coming back.
+    const picked = street('right', 'right', [flats({ side: 'left' })])
+    expect(keys(picked)).toEqual(['k#2'])
+  })
+
+  it('alerts on its first pass anyway, with its own side, when no pass throws its side, and on no other', () => {
+    for (const [up, back] of [
+      ['left', 'right'],
+      ['transit', 'transit'],
+      ['left', 'transit'],
+      ['transit', 'right'],
+    ] as const) {
+      const r = street(up, back)
+      const occs = occurrences(r)
+      expect(keys(r), `${up} ${back}`).toEqual(['k'])
+      expect(quietReason(r, occs, occs[0]), `${up} ${back}`).toBeNull()
+      expect(quietByThrow(r, occs, occs[0]), `${up} ${back}`).not.toBeNull()
+      expect(quietReason(r, occs, occs[1]), `${up} ${back}`).not.toBeNull()
+      expect(unthrownBlockIds(r, occs), `${up} ${back}`).toEqual(new Set(['k']))
+      // The side the alert shows is its own: the right going up.
+      expect(alertSide(r, occs, occs[0])).toBe('right')
+      // It is not a quiet house.
+      expect(quietHouseIds(r, occs).size).toBe(0)
+    }
+    // Where any pass throws its side, it is not flagged.
+    expect(unthrownBlockIds(street('right', 'right'), occurrences(street('right', 'right')))).toEqual(new Set())
+  })
+
+  describe('left on no side thrown by a change part way through a round, with its first pass behind the car', () => {
+    // Thrown port both ways, it alerts coming back only (on the left then). The way back is changed to starboard 450 m along, between its passes.
+    const before = street('left', 'left')
+    const after = street('left', 'right')
+    const radius = alertRadius(40)
+    const was = alertable(before, occurrences(before))
+    const all = occurrences(after)
+    const fresh = alertable(after, all)
+    const at = (occs: Occurrence[]) => occs.map((o) => [o.key, o.idx, Math.round(o.at)])
+
+    it('is told of on its next pass still ahead, keyed as its first, not done unseen behind the car', () => {
+      expect(at(was)).toEqual([['k#2', 4, 900]])
+      expect(at(fresh)).toEqual([['k', 1, 300]])
+      const kept = keepAlertsAhead(after, all, was, fresh, 450, radius)
+      expect(at(kept.occs)).toEqual([['k', 4, 900]])
+      expect(kept.occs[0].alt).toBeUndefined()
+      expect(kept.done).toEqual([])
+      // Given its own result it gives the same again, and counts nothing done.
+      expect(keepAlertsAhead(after, all, was, kept.occs, 450, radius)).toEqual(kept)
+      // Its side is that pass's, the left coming back, and its words wait for nothing (no pass throws its side).
+      expect(alertSide(after, all, kept.occs[0])).toBe('left')
+      expect(voiceable(after, all, kept.occs[0], 'right', radius)).toBe(true)
+    })
+
+    it('is done when the car is past every pass of it, as it has nowhere ahead to be told of', () => {
+      const kept = keepAlertsAhead(after, all, was, fresh, 1000, radius)
+      expect(at(kept.occs)).toEqual([['k', 1, 300]])
+      expect(kept.done).toEqual(['k'])
+    })
+
+    it('stays on its first pass when the car has not got to it, and is not moved after it alerted there and was gone by', () => {
+      expect(at(keepAlertsAhead(after, all, was, fresh, 100, radius).occs)).toEqual([['k', 1, 300]])
+      // Already alerting on its first pass before (a change elsewhere on the route), the car gone by it: left to the caller, which has it done.
+      const gone = keepAlertsAhead(after, all, fresh, fresh, 450, radius)
+      expect(at(gone.occs)).toEqual([['k', 1, 300]])
+      expect(gone.done).toEqual([])
+    })
+
+    it('is kept there through Continue Round, and taking the change back puts its alert back as it was', () => {
+      const kept = keepAlertsAhead(after, all, was, fresh, 450, radius).occs
+      const legs = courtLegsOf(fresh, kept)
+      expect(legs).toEqual({ k: 'ahead' })
+      expect(at(resumedLegs(after, all, fresh, legs, radius))).toEqual([['k', 4, 900]])
+      // Let go once its side is thrown on a pass again.
+      const thrown = street('right', 'right')
+      expect(at(resumedLegs(thrown, occurrences(thrown), alertable(thrown, occurrences(thrown)), legs, radius))).toEqual([['k', 1, 300]])
+      const undone = keepAlertsAhead(before, occurrences(before), kept, was, 450, radius)
+      expect(at(undone.occs)).toEqual([['k#2', 4, 900]])
+      expect(undone.done).toEqual([])
+    })
+  })
+
+  describe('on no side thrown, with its one alerting pass written off by a restart', () => {
+    // Thrown port and starboard: no pass throws its side, so it alerts on its first pass only, going up.
+    const r = street('left', 'right')
+    const radius = alertRadius(40)
+    const all = occurrences(r)
+    const fresh = alertable(r, all)
+    const at = (occs: Occurrence[]) => occs.map((o) => [o.key, o.idx, Math.round(o.at)])
+
+    it('is told of on its next pass ahead of the spot, keyed as its first, unless it was driven past', () => {
+      expect(at(fresh)).toEqual([['k', 1, 300]])
+      expect(at(keepUnthrownAhead(r, all, fresh, 450, radius, new Set()))).toEqual([['k', 4, 900]])
+      expect(keepUnthrownAhead(r, all, fresh, 450, radius, new Set(['k']))).toBe(fresh)
+      // Before the spot by no more than the slack, the restart counts it as still ahead; before the pass, it is where it was.
+      expect(keepUnthrownAhead(r, all, fresh, 310, radius, new Set())).toBe(fresh)
+      expect(keepUnthrownAhead(r, all, fresh, 100, radius, new Set())).toBe(fresh)
+      // With no pass of it after the spot, it stays, and the restart counts it done.
+      expect(keepUnthrownAhead(r, all, fresh, 1000, radius, new Set())).toBe(fresh)
+    })
+
+    it('leaves a block whose side is thrown on a pass as it is', () => {
+      const thrown = street('right', 'right')
+      const occs = alertable(thrown, occurrences(thrown))
+      expect(keepUnthrownAhead(thrown, occurrences(thrown), occs, 450, radius, new Set())).toBe(occs)
+    })
+  })
+
+  it('takes no side from the road for one on the line of it: it alerts wherever something is thrown, and is quiet only on transit', () => {
+    const online = (up: Side, back: Side) => street(up, back, [flats({ ...spot(0, 300) })])
+    for (const side of ['left', 'right', 'both'] as const) expect(keys(online(side, 'transit')), side).toEqual(['k'])
+    expect(keys(online('transit', 'left'))).toEqual(['k#2'])
+    // Unlike a no-throw house there, which takes the side thrown: so the list asks for its side, not shows a guess.
+    const r = online('left', 'transit')
+    expect(stopRoadSides(r, occurrences(r), 'k')).toEqual([null, null])
+  })
+
+  it('alerts on every pass, whatever is thrown, when it is further from the route than the reach, as it is met by where the driver is', () => {
+    const far = street('right', 'right', [flats({ ...spot(80, 300) })])
+    expect(occurrences(far).every((o) => o.off > quietReachFor(40))).toBe(true)
+    expect(keys(far, quietReachFor(40))).toHaveLength(occurrences(far).length)
+    expect(unthrownBlockIds(far, occurrences(far), quietReachFor(40)).size).toBe(0)
+  })
+
+  it('is told of in the Stops list as a house is when it is quiet on some passes, and in orange words when it is quiet on all', () => {
+    expect(quietText([null, 'otherSide'], 'block')).toBe('quiet on pass 2: you throw the other side')
+    expect(quietText(['otherSide', 'otherSide'], 'block')).toBe('never on a side you throw, so it alerts on its first pass anyway. Check its side.')
+    expect(quietText(['transit', 'otherSide'], 'block')).toBe('never on a side you throw, so it alerts on its first pass anyway. Check its side.')
+    expect(quietText(['transit'], 'block')).toBe('only on transit, so it alerts on its first pass anyway. Check the throw side there.')
+    expect(quietText([null], 'block')).toBe('')
+    // A house as ever.
+    expect(quietText(['otherSide'])).toBe('quiet here: you throw the other side')
+  })
+
+  it('is counted in the note under the list, after the houses', () => {
+    expect(quietNote(0, 1)).toBe('1 apartment block is never on a side you throw, so it alerts on its first pass anyway: it is in orange above.')
+    expect(quietNote(2, 3)).toBe(
+      "2 no-throw houses won't alert: they are on transit stretches, or on the side you don't throw. 3 apartment blocks are never on a side you throw, so each alerts on its first pass anyway: they are in orange above.",
+    )
+    expect(quietNote(1)).toBe("1 no-throw house won't alert: it is on a transit stretch, or on the side you don't throw.")
+    expect(quietNote(0, 0)).toBe('')
+  })
+
+  it('is told of when one just added is on no side thrown', () => {
+    const r = street('left', 'right')
+    const added = r.stops
+    expect(unthrownBlocks(r, added)).toEqual(added)
+    expect(unthrownBlocks(street('right', 'left'), added)).toEqual([])
+    expect(unthrownNote(1)).toBe('It is never on a side you throw, so it alerts on its first pass anyway: check it in the list, where it is in orange.')
+    expect(unthrownNote(3)).toBe('3 of them are never on a side you throw, so each alerts on its first pass anyway: check them in the list, where they are in orange.')
+    expect(unthrownNote(0)).toBe('')
+    // One of several added at once is said to be one of them: "It" would not say which.
+    expect(unthrownNote(1, 1)).toBe('It is never on a side you throw, so it alerts on its first pass anyway: check it in the list, where it is in orange.')
+    expect(unthrownNote(1, 4)).toBe('1 of them is never on a side you throw, so it alerts on its first pass anyway: check it in the list, where it is in orange.')
+    expect(unthrownNote(2, 4)).toMatch(/^2 of them are never on a side you throw/)
+  })
+
+  it('has its words wait until the driver is on its side, on the pass it alerts on', () => {
+    const r = street('right', 'left')
+    const [first, second] = occurrences(r)
+    const radius = alertRadius(40)
+    expect(voiceable(r, occurrences(r), first, 'right', radius)).toBe(true)
+    expect(voiceable(r, occurrences(r), first, 'left', radius)).toBe(false)
+    expect(voiceable(r, occurrences(r), second, 'left', radius)).toBe(true)
+    expect(voiceable(r, occurrences(r), second, 'transit', radius)).toBe(false)
+  })
+})
+
+describe('what is said of an apartment block with the usual two papers', () => {
+  const flats = (extra: Partial<Stop> = {}): Stop => ({ id: 'k', type: 'block', pathIdx: 0, lat: 0, lng: 0, qty: 2, ...extra })
+
+  it('leaves the count out, as nearly every block gets two', () => {
+    expect(alertSpeech([flats()], 'left')).toBe('Apartment block, port.')
+    expect(alertSpeech([flats({ label: 'Oak Towers' })], 'right')).toBe('Apartment block, Oak Towers, starboard.')
+    expect(alertSpeech([flats({ address: '9 Elm Street' })], null)).toBe('Apartment block, 9.')
+  })
+
+  it('says any other count, one included', () => {
+    expect(alertSpeech([flats({ qty: 3 })], 'left')).toBe('Apartment block, 3 papers, port.')
+    expect(alertSpeech([flats({ qty: 1 })], 'left')).toBe('Apartment block, 1 paper, port.')
+    expect(alertSpeech([flats({ qty: 20 })], 'left')).toBe('Apartment block, 20 papers, port.')
+  })
+
+  it('says the two for the banner’s label, which says all the banner shows', () => {
+    expect(alertSpeech([flats()], 'left', true)).toBe('Apartment block, 2 papers, port.')
+    expect(alertSpeech([flats({ qty: 12 })], 'left', true)).toBe('Apartment block, 12 papers, port.')
+    // A bundle drop with two papers is said with them, as ever.
+    expect(alertSpeech([flats({ type: 'bundle' })], 'left')).toBe('Bundle drop, 2 papers.')
+  })
+})
+
+describe('the banner of an apartment block once it is gone by', () => {
+  const radius = alertRadius(40)
+  const at = (key: string, type: StopType, m: number): Occurrence => ({ key, stop: { id: key, type, pathIdx: 0, lat: 0, lng: 0 }, idx: 0, at: m, off: 0 })
+
+  it('is up until the block is gone by, and then goes, though its zone runs on', () => {
+    const k = at('k', 'block', 500)
+    expect(pickCurrent([k], 505, 505, null, radius)).toBe(k)
+    expect(pickCurrent([k], 500 + HEAD_PASSED_M, 500 + HEAD_PASSED_M, null, radius)).toBeUndefined()
+    expect(pickCurrent([k], 530, 530, null, radius)).toBeUndefined()
+    // Still in its zone, so it stays queued and leaving the zone counts it done.
+    expect(zoneExit(k, 530, radius)).toBeNull()
+    expect(zoneExit(k, 541, radius)).toBe('passed')
+  })
+
+  it('gives way to another stop gone by, which still shows as it did', () => {
+    const k = at('k', 'block', 520)
+    expect(pickCurrent([k, at('b', 'bundle', 500)], 540, 540, null, radius)?.key).toBe('b')
+    expect(pickCurrent([k, at('r', 'request', 510)], 540, 540, null, radius)?.key).toBe('r')
+    expect(pickCurrent([k, at('h', 'nothrow', 505)], 540, 540, null, radius)?.key).toBe('h')
   })
 })

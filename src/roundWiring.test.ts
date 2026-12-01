@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AlertBanner } from './AlertBanner'
 import { AlertPhoto } from './AlertPhoto'
 import App from './App'
-import { freshStart, restartEffect } from './bundleFlow'
 import { BundlesSheet } from './BundlesSheet'
 import { bundleRows, bundlesLeft, markDropped, NEXT_BEHIND_SPEECH, stillNextSpeech } from './bundles'
 import type { Fix } from './device'
@@ -23,7 +22,8 @@ import { VOICE_TEST_GAP_MS, sideWords } from './sideVoice'
 import { sound } from './sound'
 import { say, stopSpeaking, unlockSpeech } from './speech'
 import { StartPicker } from './StartPicker'
-import type { LoadList, NamedSection, Pt, RoundState, Route, Stop } from './types'
+import { TurnCard } from './TurnCard'
+import type { LoadList, NamedSection, Pt, RoundState, Route, Side, Stop } from './types'
 import { Segmented } from './ui'
 
 /*
@@ -1574,18 +1574,43 @@ describe('never holding the list in silence, on the real screen', () => {
       expect(s.nextName()).toBe('Z')
     })
 
-    it('tells it by itself too, when the round carries on by itself', () => {
+    it('waits for a tap after a shaky rejoining too, saying nothing of it meanwhile, and tells it once the driver taps', () => {
       const s = started(routeOf([[0, 0], [0, 1500]], STOPS), ['M', 'Z'])
-      s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 700], [0, 700], [0, 850]))
+      // (Fixes of 30 m on the parallel street, just before the car is back: a shaky rejoining. It waits for the driver all the same.)
+      s.drive(legs(10, [0, 0], [0, 300]))
+      s.drive(legs(10, [0, 300], [150, 310], [150, 700]).map((f) => ({ ...f, accuracy: 30 })))
+      s.drive(legs(10, [150, 700], [0, 700], [0, 850]))
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: true })
+      // Over a minute on, slowly: still asking, and nothing said of M. (Before, it carried on from here after a minute, and then told of M.)
+      s.drive(legs(2.5, [0, 850], [0, 1050]))
       expect(s.offRoute()?.phase).toBe('rejoined')
-      const slowly = legs(2.5, [0, 850], [0, 1050])
-      while (s.offRoute() && slowly.length) s.drive(slowly.splice(0, 1))
-      expect(s.notice()).toBe('Carrying on from here.')
-      // It waits for that notice to go from the bar.
-      s.drive(slowly.splice(0, 2))
-      expect([s.notice(), toldAloud()]).toEqual(['Carrying on from here.', 0])
-      s.drive(slowly.splice(0, 6))
-      expect(s.notices).toEqual(['Carrying on from here.', behind('M')])
+      expect([s.notices, toldAloud()]).toEqual([[], 0])
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.offRoute()).toBeUndefined()
+      s.drive(legs(10, [0, 1050], [0, 1150]))
+      expect(s.notices).toEqual([behind('M')])
+      expect(toldAloud()).toBe(1)
+    })
+
+    it('says nothing of it while the driver is taken back, nor when asked again, and tells it once they tap Carry on from here', () => {
+      const s = started(routeOf([[0, 0], [0, 2000]], STOPS), ['M', 'Z'])
+      s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 800], [0, 800], [0, 950]))
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      s.offRoute()?.onTakeBack()
+      s.update()
+      // On along the route instead of back: still being taken back, and nothing said of M.
+      s.drive(legs(10, [0, 950], [0, 1350]))
+      expect(s.offRoute()?.phase).toBe('returning')
+      expect([s.notices, toldAloud()]).toEqual([[], 0])
+      // On 500 m further than the nearest they got: asked again, and still nothing of M until the tap.
+      s.drive(legs(10, [0, 1350], [0, 1500]))
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      expect([s.notices, toldAloud()]).toEqual([[], 0])
+      s.offRoute()?.onCarryOn()
+      s.update()
+      s.drive(legs(10, [0, 1500], [0, 1600]))
+      expect(s.notices).toEqual([behind('M')])
       expect(toldAloud()).toBe(1)
     })
   })
@@ -2841,8 +2866,8 @@ describe('a round over but for its bundles, on the start screen', () => {
     s.press('Choose Where to Start')
     const picker = s.find<Parameters<typeof StartPicker>[0]>(StartPicker)
     if (!picker) throw new Error('No picker is up')
-    // As the picker works it out: on this round it finds no finished round to start afresh from.
-    const said = restartEffect(picker.round, picker.occs, picker.handled, 500, picker.slack, freshStart(false, false))
+    // As the picker says it, from the round, which works it out as the start does it.
+    const said = picker.effect(500)
     picker.onPick(500, 'here')
     s.update()
     const after = new Set(s.props.round.handledStopIds)
@@ -2891,7 +2916,7 @@ describe('the drive back to the route from a bundle away from it, on the real sc
   }
   const backToStreet = (s: ReturnType<typeof roundScreen>) => watched(s, [...legs(5, [120, 1000], [0, 1000]), ...legs(10, [0, 1000], [0, 1500])])
   /** What the driver heard or saw of leaving the route and coming back to it. */
-  const told = (s: ReturnType<typeof roundScreen>) => [...s.said().filter((t) => /route/i.test(t)), ...s.notices.filter((n) => /route|Carrying/.test(n))]
+  const told = (s: ReturnType<typeof roundScreen>) => [...s.said().filter((t) => /route/i.test(t)), ...s.notices.filter((n) => /route/.test(n))]
 
   it('is part of the visit, not leaving the route, once Dropped is tapped', () => {
     const { s, seen } = upToK()
@@ -3372,7 +3397,8 @@ describe('carrying on from where the route is rejoined, on the real screen', () 
   // to the second street, past L and the house J, which are before where it comes back on, at about 1,400 m. K, a house further on, is after it, as D is.
   const noThrow = (id: string, xy: XY): Stop => ({ id, type: 'nothrow', pathIdx: 0, label: id, ...spot(xy) })
   const STOPS = [bundle('A', [8, 100]), bundle('L', [8, 500]), bundle('D', [108, 100]), noThrow('J', [108, 700]), noThrow('K', [108, 150])]
-  const rejoined = () => {
+  /** With `poor`, the cut across is on fixes of 30 m: the rejoining is shaky (see `shakyAt` in offRoute.ts), which the banner says, and it waits for a tap all the same. */
+  const rejoined = (poor = false) => {
     const s = roundScreen(routeOf([[0, 0], [0, 800], [100, 800], [100, 0]], STOPS), { order: ['A', 'D', 'L'] })
     s.press('Start Round')
     s.drive(legs(10, [0, 0], [0, 150]))
@@ -3381,7 +3407,9 @@ describe('carrying on from where the route is rejoined, on the real screen', () 
     s.update()
     s.list()?.onClose()
     s.update()
-    s.drive(legs(10, [0, 150], [0, 200], [100, 500], [100, 270]))
+    s.drive(legs(10, [0, 150], [0, 200]))
+    s.drive(legs(10, [0, 200], [100, 500]).map((f) => (poor ? { ...f, accuracy: 30 } : f)))
+    s.drive(legs(10, [100, 500], [100, 270]))
     expect(s.offRoute()?.phase).toBe('rejoined')
     expect(s.props.round.handledStopIds).toEqual(['A', 'D'])
     return s
@@ -3389,8 +3417,10 @@ describe('carrying on from where the route is rejoined, on the real screen', () 
   const kept = { dropped: ['D'], missed: ['A'] }
   const rows = [['A', 'missed'], ['D', 'dropped'], ['L', 'next']]
 
-  it('tells of the stops it moves, and no bundle among them', () => {
-    expect(rejoined().offRoute()?.effect).toBe('1 stop before it will count as done.')
+  it('tells of the thrown street and the stops it skips, and no bundle among them, but names the bundle drop it leaves to do in between', () => {
+    // From where the car cut across to where it is now, all of it thrown on both sides. (Before: "1 stop before it will count as done.") L, in between
+    // and not done, stays to do, as every bundle does. (Before, it was not said.)
+    expect(rejoined().offRoute()?.effect).toBe('Carrying on from here skips 1.1 km of houses on both sides and 1 stop (bundle drop L stays to do).')
   })
 
   it('keeps every bundle as it was when the driver taps Carry on from here: on either side of the spot, a drop, a miss and one still to do', () => {
@@ -3402,11 +3432,16 @@ describe('carrying on from where the route is rejoined, on the real screen', () 
     expect(s.openList()?.rows.map((r) => [r.id, r.status])).toEqual(rows)
   })
 
-  it('keeps them the same when it carries on by itself', () => {
-    const s = rejoined()
-    const slowly = legs(2.5, [100, 270], [100, 110])
-    while (s.offRoute() && slowly.length) s.drive(slowly.splice(0, 1))
-    expect(s.notice()).toBe('Carrying on from here.')
+  it('waits for a tap after a shaky rejoining too, and keeps them the same when the driver taps', () => {
+    const s = rejoined(true)
+    expect(s.offRoute()?.shaky).toBe(true)
+    // Over a minute on, slowly: still asking, and nothing more counted done. (Before, it carried on from here after a minute.)
+    s.drive(legs(2.5, [100, 270], [100, 110]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(s.props.round.handledStopIds).toEqual(['A', 'D'])
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.offRoute()).toBeUndefined()
     expect(s.props.round).toMatchObject(kept)
     expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['A', 'D', 'J']))
     expect(s.openList()?.rows.map((r) => [r.id, r.status])).toEqual(rows)
@@ -3434,20 +3469,31 @@ describe('a side street onto a later street of the route beside the one left, on
       s.press('Start Round')
       const down = legs(10, [0, 0], [0, 1050], [-apart, 1050]).length
       let asked = -1
-      for (const [k, f] of legs(10, [0, 0], [0, 1050], [-apart, 1050], [-apart, 0]).entries()) {
+      // The phase 50 m short of the end of the route, where the driver is going home.
+      let nearEnd: string | undefined
+      const drive = legs(10, [0, 0], [0, 1050], [-apart, 1050], [-apart, 0])
+      for (const [k, f] of drive.entries()) {
         s.drive([f])
         if (asked < 0 && s.offRoute()?.phase === 'rejoined') asked = k
+        if (k === drive.length - 6) nearEnd = s.offRoute()?.phase
       }
       expect(asked).toBeGreaterThanOrEqual(down)
       expect(asked - down).toBeLessThan(20)
       // (150 m apart, the car is out of reach of both streets halfway across, and off the route for a moment.)
-      expect(s.said()).toEqual([
-        ...(apart > 100 ? ['Off route.'] : []),
+      // Then, as it is a real wrong turn with the phone awake, it waits for the driver all the way down the second street, reminding them every
+      // 30 s where they left the route; nothing carries on by itself, and nothing is said of M meanwhile. Only at the end of the route, where the
+      // round is over, is M told of as behind. (Before, a minute on it said "Carrying on from here." and "Next bundle is behind you.")
+      expect(nearEnd).toBe('rejoined')
+      const said = s.said()
+      expect(said.slice(0, apart > 100 ? 2 : 1)).toEqual([
+        ...(apart > 100 ? [expect.stringMatching(/^Off route\. Where you left it is \d+ metres (on your right|behind you|ahead of you)\.$/)] : []),
         expect.stringMatching(/^Back on the route, 1\.[12] kilometres further on\.$/),
-        'Carrying on from here.',
-        'Next bundle is behind you.',
       ])
-      expect(s.notices).toContain('Next bundle M is behind you. Mark it or move it in the Bundles list.')
+      const reminders = said.slice(apart > 100 ? 2 : 1, -1)
+      expect(reminders.length).toBe(2)
+      for (const text of reminders) expect(text).toMatch(/^Where you left the route is \d+ metres behind you\.$/)
+      expect(said.at(-1)).toBe('Next bundle is behind you.')
+      expect(s.notices).toEqual(['Next bundle M is behind you. Mark it or move it in the Bundles list.'])
     })
   }
 })
@@ -4539,5 +4585,1010 @@ describe('photos with the alerts, on the real screen', () => {
     settle(() => App())
     expect(vi.mocked(tidyPhotos).mock.calls).toEqual([[new Set([...ALL, 'other'])]])
     vi.unstubAllGlobals()
+  })
+})
+
+describe('after a wrong turn, sticking to the route and guiding back to where it was left, on the real screen', () => {
+  const started = (route: Route, order?: string[]) => {
+    const s = roundScreen(route, { order })
+    s.press('Start Round')
+    return s
+  }
+  /** The words asked for that are of the route: off it, back on it, where it was left. */
+  const ofRoute = (s: ReturnType<typeof roundScreen>) => s.said().filter((t) => /route/.test(t))
+
+  it('says where the place left is when the driver goes off the route, and in the reminders', () => {
+    const s = started(routeOf([[0, 0], [0, 1500]], [bundle('Z', [8, 1400])]))
+    // East off the route at 300 m, and on east: the place left is behind the car.
+    s.drive(legs(10, [0, 0], [0, 300], [400, 300]))
+    expect(ofRoute(s)).toEqual([expect.stringMatching(/^Off route\. Where you left it is \d0 metres behind you\.$/), expect.stringMatching(/^Still off route\. Where you left it is \d+ metres behind you\.$/)])
+    // Back the way they came: back where they left it.
+    s.drive(legs(10, [400, 300], [0, 300], [0, 400]))
+    expect(ofRoute(s).at(-1)).toBe('Back on route.')
+  })
+
+  it('shows no turn, and says none, from the new place while a jump onto another part of the route is held back', () => {
+    // North to 250 m, a loop east and round, back west along y = 200 across the first street, and a turn north 150 m west of it. The car turns west
+    // at the crossing on the way north, onto the later part (a jump of more than 450 m), and on to the turn: while the jump there is held back, and
+    // once it is asked about, the turn north is the new place's, and is not shown or said. (Before, it showed while the jump was held.)
+    const route = routeOf([[0, 0], [0, 250], [300, 250], [300, 200], [-150, 200], [-150, 600]], [bundle('M', [308, 225]), bundle('Z', [-158, 500])])
+    const s = started(route, ['M', 'Z'])
+    const northAt = 250 + 300 + 50 + 450
+    const shown: number[] = []
+    let asked = false
+    for (const f of legs(10, [0, 0], [0, 200], [-150, 200], [-150, 300])) {
+      s.drive([f])
+      const card = s.find<Parameters<typeof TurnCard>[0]>(TurnCard)
+      if (card && 'turn' in card && card.turn.at === northAt) shown.push(f.x)
+      asked ||= s.offRoute()?.phase === 'rejoined'
+    }
+    expect(asked).toBe(true)
+    expect(shown).toEqual([])
+    expect(s.said().filter((t) => /right/i.test(t))).toEqual([])
+  })
+
+  it('takes driving back towards where the route was left for being taken back as soon as it is 100 m nearer, without waiting a minute', () => {
+    const s = started(routeOf([[0, 0], [0, 1500]], [bundle('M', [8, 400]), bundle('Z', [8, 1400])]), ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 800], [0, 800], [0, 950]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    // Turned round, back down the route towards it: 15 s on, 150 m nearer.
+    s.drive(legs(10, [0, 950], [0, 800]))
+    expect(s.offRoute()?.phase).toBe('returning')
+    s.drive(legs(10, [0, 800], [0, 420]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(ofRoute(s).at(-1)).toBe('Back on route.')
+  })
+
+  describe('a skip that leaves nothing to do', () => {
+    // North 1,500 m, transit from 300 m to 1,100 m. The car turns off at 400 m and comes back on at 800 m: nothing thrown and no stop in between.
+    const transit = (stops: Stop[]): Route => ({ ...routeOf([[0, 0], [0, 300], [0, 1100], [0, 1500]], stops), sideChanges: [{ idx: 0, side: 'both' }, { idx: 1, side: 'transit' }, { idx: 2, side: 'both' }] })
+    const wrong = (s: ReturnType<typeof roundScreen>) => s.drive(legs(10, [0, 0], [0, 400], [150, 410], [150, 800], [0, 800], [0, 930]))
+
+    it('waits for a tap all the same, past a minute, and the banner says what carrying on skips and to tap', () => {
+      const s = started(transit([bundle('Z', [8, 1400])]))
+      wrong(s)
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: false, effect: 'Carrying on from here skips no houses and no stops.' })
+      // (Before, it carried on from here by itself after a minute.)
+      s.drive(legs(2.5, [0, 930], [0, 1100]))
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      expect(s.notices).toEqual([])
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.offRoute()).toBeUndefined()
+    })
+
+    it('waits for the driver when a stop to do is in between, bundles too, as it does when there is none, and names a bundle drop left there', () => {
+      const s = started(transit([bundle('B', [8, 600]), bundle('Z', [8, 1400])]), ['B', 'Z'])
+      wrong(s)
+      // Carrying on leaves B to do, behind the car, and the banner says so. (Before, it said only that it skipped no houses and no stops.)
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: false, effect: 'Carrying on from here skips no houses and no stops (bundle drop B stays to do).' })
+      s.drive(legs(2.5, [0, 930], [0, 1100]))
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.props.round.handledStopIds).not.toContain('B')
+    })
+
+    it('does not name a bundle drop in between that the route comes back to further on', () => {
+      // B is on a street the route drives again after the part skipped: the car comes to it there.
+      const back: Route = { ...routeOf([[0, 0], [0, 300], [0, 1100], [0, 1500], [20, 1500], [20, 500]], [bundle('B', [10, 600]), bundle('Z', [28, 520])]), sideChanges: [{ idx: 0, side: 'both' }, { idx: 1, side: 'transit' }, { idx: 2, side: 'both' }] }
+      const s = started(back, ['B', 'Z'])
+      wrong(s)
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', effect: 'Carrying on from here skips no houses and no stops.' })
+    })
+  })
+
+  it('asks again, with a tone, when the driver taken back goes on 500 m along the route instead, and reminds them where it is on the way', () => {
+    const s = started(routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 400]), bundle('Z', [8, 2400])]), ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 800], [0, 800], [0, 950]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.offRoute()?.onTakeBack()
+    s.update()
+    expect(s.offRoute()?.phase).toBe('returning')
+    const tones = vi.mocked(sound.offRoute).mock.calls.length
+    s.drive(legs(10, [0, 950], [0, 1500]))
+    // (Before, it carried on from there by itself.)
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(ofRoute(s).slice(-2)).toEqual([expect.stringMatching(/^Where you left the route is \d+ metres behind you\.$/), expect.stringMatching(/^Back on the route, 1\.[12] kilometres further on\.$/)])
+    expect(vi.mocked(sound.offRoute).mock.calls.length).toBe(tones + 2)
+  })
+
+  it('is back where the route was left when the car is back on that street heading its way, though the tracker has it on the second pass of it', () => {
+    // North up A (x = 0) to 600 m, east, south down B (x = 300), west along the bottom, and north up A again: A is driven twice, the same way. The car
+    // turns off A at 200 m along the street to B, and down B: asked, 1.1 km further on. Taken back, it comes back up B, along a street to A at 150 m,
+    // and north up A. Coming to A from far on along the route, the tracker puts the car on A's second pass; the ground has it on the first, where it
+    // left the route, going its way.
+    const route = routeOf([[0, 0], [0, 600], [300, 600], [300, 0], [0, 0], [0, 900]], [bundle('M', [8, 400]), bundle('Z', [8, 850])])
+    const s = started(route, ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 200], [300, 200], [300, 50]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.offRoute()?.onTakeBack()
+    s.update()
+    s.drive(legs(10, [300, 50], [300, 150], [0, 150], [0, 170]))
+    const cut = vi.mocked(stopSpeaking).mock.calls.length
+    s.drive(legs(10, [0, 170], [0, 260]))
+    // Back on route, not asked again as somewhere else; and not by a restart, which would cut short what is being said.
+    expect(s.offRoute()).toBeUndefined()
+    expect(ofRoute(s).filter((t) => /^Back on the route/.test(t))).toHaveLength(1)
+    expect(ofRoute(s).at(-1)).toBe('Back on route.')
+    expect(vi.mocked(stopSpeaking).mock.calls.length).toBe(cut)
+    // The round goes on from the first pass: M comes up on it, and the furthest reached is kept there.
+    s.drive(legs(10, [0, 260], [0, 390]))
+    expect(s.banner()).toEqual(['M'])
+    expect(s.props.round.furthest ?? 0).toBeLessThan(600)
+  })
+
+  it('ends the wait at the end of the route after Take me back and going on 500 m, and is quiet past it', () => {
+    const s = started(routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 600]), bundle('Z', [8, 2400])]), ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 800], [0, 800], [0, 950]))
+    s.offRoute()?.onTakeBack()
+    s.update()
+    s.drive(legs(10, [0, 950], [0, 1500]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    // On to the end of the route, and on home 1 km: the wait ends at the end, as after a first rejoining, and nothing more is said.
+    s.drive(legs(10, [0, 1500], [0, 2500]))
+    expect(s.offRoute()).toBeUndefined()
+    const said = ofRoute(s).length
+    s.drive(legs(10, [0, 2500], [0, 3500]))
+    expect(ofRoute(s)).toHaveLength(said)
+    expect(s.props.round.furthest ?? 0).toBeGreaterThanOrEqual(2400)
+  })
+
+  it('ends the wait at the end of the route after Take me back with less than 500 m of it left, and is quiet past it', () => {
+    // Asked 250 m from the end, the driver taps Take me back and drives on to the end instead: too little route is left to be asked again. (Before, the
+    // furthest reached stayed where it was when the route was left, so the round never knew it had got to the end: the banner stayed, and past the end
+    // the phone was taken for being off the route.)
+    const s = started(routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 600]), bundle('Z', [8, 2400])]), ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 300], [150, 310], [150, 2100], [0, 2100], [0, 2250]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.offRoute()?.onTakeBack()
+    s.update()
+    expect(s.offRoute()?.phase).toBe('returning')
+    // Being taken back, the wait goes on short of the end.
+    s.drive(legs(10, [0, 2250], [0, 2420]))
+    expect(s.offRoute()?.phase).toBe('returning')
+    s.drive(legs(10, [0, 2420], [0, 2500]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(s.props.round.furthest ?? 0).toBeGreaterThanOrEqual(2400)
+    const said = ofRoute(s).length
+    s.drive(legs(10, [0, 2500], [0, 2900], [300, 2900]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(ofRoute(s)).toHaveLength(said)
+  })
+
+  it('does not end the wait, nor the round, where the way back to a place left near the start runs along the end of a round that ends there', () => {
+    // A loop that ends where it starts. The car leaves the first street at 150 m, comes back onto the last one, 450 m before the end, is asked and taps
+    // Take me back, and goes back along the last street, through the start and up the first street to where it left. (Before, the end of the route on
+    // the way back ended the wait and the round there: never back on route, the furthest reached at the end, and a later wrong turn not noticed.)
+    const s = started(routeOf([[0, 0], [0, 1000], [900, 1000], [900, 0], [0, 0]], [bundle('M', [8, 600]), bundle('Z', [892, 500])]), ['M', 'Z'])
+    let asked = false
+    for (const f of legs(10, [0, 0], [0, 150], [450, 150], [450, 0], [250, 0])) {
+      s.drive([f])
+      if (!asked && s.offRoute()?.phase === 'rejoined') {
+        asked = true
+        s.offRoute()?.onTakeBack()
+        s.update()
+      }
+    }
+    expect(asked).toBe(true)
+    expect(s.offRoute()?.phase).toBe('returning')
+    s.drive(legs(10, [250, 0], [0, 0], [0, 150], [0, 700]))
+    expect(ofRoute(s)).toContain('Back on route.')
+    expect(s.props.round.furthest ?? 0).toBeLessThan(1000)
+    // A wrong turn later on is still noticed.
+    s.drive(legs(10, [0, 700], [300, 700], [300, 900]))
+    expect(s.offRoute()?.phase).toBe('off')
+  })
+
+  /** Drives `steps`, tapping Take me back the first time the round asks. */
+  const tapBackOnAsk = (s: ReturnType<typeof roundScreen>, steps: Step[]) => {
+    let asked = false
+    for (const f of steps) {
+      s.drive([f])
+      if (!asked && s.offRoute()?.phase === 'rejoined') {
+        asked = true
+        s.offRoute()?.onTakeBack()
+        s.update()
+      }
+    }
+    return asked
+  }
+
+  it('does not end the wait, nor the round, at a depot at the end of the route that the driver goes past the place left to, to turn round', () => {
+    // Up A (x = 0) from the depot, round a block, and back down A to the depot. The car turns off A at 200 m, comes back onto it 200 m higher up,
+    // heading down: asked, 2.7 km further on. Taken back, it drives down A past the place left, on the other side of the street, turns round at
+    // the depot and comes back up A. (Before, the end of the route at the depot, further from the place left than where the car was asked, ended
+    // the wait and the round there: never back on route, and the furthest reached at the end.)
+    const route = routeOf([[0, 0], [0, 600], [400, 600], [400, 1200], [0, 1200], [0, 600], [0, 0]], [bundle('M', [8, 450]), bundle('N', [392, 900]), bundle('Z', [-8, 300])])
+    const s = started(route, ['M', 'N', 'Z'])
+    expect(tapBackOnAsk(s, legs(10, [0, 0], [0, 200], [150, 200], [150, 400], [0, 400], [0, 0]))).toBe(true)
+    s.drive([...legs(8, [0, 0], [3, 5], [0, 10]), ...legs(10, [0, 10], [0, 400])])
+    expect(ofRoute(s)).toContain('Back on route.')
+    expect(s.props.round.furthest ?? 0).toBeLessThan(1000)
+    expect(s.notices).not.toContain(behind('M'))
+    // A wrong turn later on is still noticed.
+    s.drive(legs(10, [0, 400], [0, 500], [-300, 500], [-300, 700]))
+    expect(s.offRoute()?.phase).toBe('off')
+  })
+
+  it('does not end the wait, nor the round, where the last street of a loop comes into the start from the side away from the place left', () => {
+    // East along the first street from the start, round, back west along a street 200 m north, south and east into the start. The car turns off the
+    // first street at 220 m, comes back onto the street 200 m north, heading west, taps Take me back and follows the route round to the start and on
+    // east to where it left. (Before, the end of the route 40 m short of the start ended the wait and the round.)
+    const route = routeOf([[0, 0], [800, 0], [800, 200], [-100, 200], [-100, 0], [0, 0]], [bundle('M', [500, 8]), bundle('Z', [792, 100])])
+    const s = started(route, ['M', 'Z'])
+    expect(tapBackOnAsk(s, legs(10, [0, 0], [220, 0], [220, 200], [-100, 200], [-100, 0], [0, 0], [220, 0], [400, 0]))).toBe(true)
+    expect(ofRoute(s)).toContain('Back on route.')
+    expect(s.props.round.furthest ?? 0).toBeLessThan(1000)
+    s.drive(legs(10, [400, 0], [450, 0], [450, -300]))
+    expect(s.offRoute()?.phase).toBe('off')
+  })
+
+  it('ends the wait at the end of the route after Take me back, going off and coming back further on again, and is quiet past it', () => {
+    // Taken back from 1.6 km, the driver leaves the route again and comes back onto it further on, at 2.2 km: asked again. On to the end and 1 km home.
+    // (Before, the furthest reached stayed where the route was first left, so the wait never ended: 'Still off route' every 30 s all the way home.)
+    const s = started(routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 600]), bundle('Z', [8, 2400])]), ['M', 'Z'])
+    expect(tapBackOnAsk(s, legs(10, [0, 0], [0, 300], [150, 310], [150, 1500], [0, 1500], [0, 1650]))).toBe(true)
+    expect(s.offRoute()?.phase).toBe('returning')
+    s.drive(legs(10, [0, 1650], [150, 1660], [150, 2100], [0, 2100], [0, 2300]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.drive(legs(10, [0, 2300], [0, 2500]))
+    expect(s.offRoute()).toBeUndefined()
+    const said = ofRoute(s).length
+    s.drive(legs(10, [0, 2500], [0, 3500]))
+    expect(ofRoute(s)).toHaveLength(said)
+    expect(s.props.round.furthest ?? 0).toBeGreaterThanOrEqual(2400)
+  })
+
+  it('ends the wait once the driver taken back goes on through the end of a loop and away home, with the furthest reached at the end', () => {
+    // As above, the loop that ends where it starts: taken back from the last street, the driver drives on through the end, and on west 2 km, home.
+    // The end of the route is too near the place left to end the wait there; 500 m further from the place left than they have been, off the route
+    // past its end, it ends. (Before, the guide back stayed up all the way home, and the round never knew it had got to the end.)
+    const s = started(routeOf([[0, 0], [0, 1000], [900, 1000], [900, 0], [0, 0]], [bundle('M', [8, 600]), bundle('Z', [892, 500])]), ['M', 'Z'])
+    expect(tapBackOnAsk(s, legs(10, [0, 0], [0, 150], [450, 150], [450, 0], [250, 0]))).toBe(true)
+    s.drive(legs(10, [250, 0], [0, 0], [-300, 0]))
+    expect(s.offRoute()?.phase).toMatch(/returning|off/)
+    s.drive(legs(10, [-300, 0], [-2000, 0]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(s.props.round.furthest ?? 0).toBeGreaterThanOrEqual(3700)
+  })
+
+  it('does not end the wait, nor the round, at the start of a loop when the driver taken back leaves the route on the way there and comes back on', () => {
+    // As above, the loop that comes into the start, with the place left 220 m along the first street: on the way round to the start, taken back, the
+    // phone's fixes are 85 m off the street for 9 s, or the driver makes a detour of 120 m, and is asked again. (Before, the furthest reached was let
+    // go then, went to the end of the route with the start, and the wait and the round ended there: never back on route, and a later wrong turn unseen.)
+    const route = routeOf([[0, 0], [800, 0], [800, 200], [-100, 200], [-100, 0], [0, 0]], [bundle('M', [500, 8]), bundle('Z', [792, 100])])
+    const drift: Step[] = Array.from({ length: 9 }, (_, i) => ({ x: -185, y: 170 - 10 * (i + 1), speed: 10, heading: 180 }))
+    for (const [name, way] of [
+      ['a drift', [...legs(10, [-100, 200], [-100, 170]), ...drift, ...legs(10, [-100, 80], [-100, 0])]],
+      ['a detour', legs(10, [-100, 200], [-100, 190], [-220, 190], [-220, 120], [-100, 120], [-100, 0])],
+    ] as [string, Step[]][]) {
+      vi.clearAllMocks()
+      const s = started(route, ['M', 'Z'])
+      expect(tapBackOnAsk(s, legs(10, [0, 0], [220, 0], [220, 200], [-100, 200])), name).toBe(true)
+      s.drive([...way, ...legs(10, [-100, 0], [0, 0], [220, 0], [400, 0])])
+      expect(ofRoute(s), name).toContain('Back on route.')
+      expect(s.props.round.furthest ?? 0, name).toBeLessThan(1000)
+      s.drive(legs(10, [400, 0], [450, 0], [450, -300]))
+      expect(s.offRoute()?.phase, name).toBe('off')
+    }
+  })
+
+  it('ends the wait once the driver taken back near the end goes on to it and home along a street of the route before the place left', () => {
+    // Up the first street, across and down the last, which ends 320 m from the place left, 400 m up the first: taken back from the last street, the
+    // driver goes on to the end, round the block to the first street, 80 m up it and away west, home. (Before, the furthest reached was let go on the
+    // first street, before the place left, and stayed short of the end: the wait never ended.)
+    const s = started(routeOf([[0, 0], [0, 800], [300, 800], [300, 300]], [bundle('M', [8, 600]), bundle('Z', [292, 400])]), ['M', 'Z'])
+    expect(tapBackOnAsk(s, legs(10, [0, 0], [0, 400], [150, 400], [150, 650], [300, 650], [300, 300]))).toBe(true)
+    s.drive(legs(10, [300, 300], [300, -20], [0, -20], [0, 80], [-1500, 80]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(s.props.round.furthest ?? 0).toBeGreaterThanOrEqual(1500)
+  })
+
+  describe('a wrong turn with poor fixes before the question', () => {
+    const route = routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 600]), bundle('Z', [8, 2400])])
+    const way = legs(10, [0, 0], [0, 300], [150, 300], [150, 1000], [0, 1000], [0, 2300])
+    // Back at the route at 1,000 m: the question comes a dozen fixes or so later.
+    const back = legs(10, [0, 0], [0, 300], [150, 300], [150, 1000], [0, 1000]).length
+    const poorAt = (at: number[]) => way.map((f, i) => (at.includes(back - i) ? { ...f, accuracy: 30 } : f))
+
+    it('waits with one poor fix before the question, as after a real wrong turn, and says nothing of GPS', () => {
+      const one = started(route, ['M', 'Z'])
+      one.drive(poorAt([20]))
+      expect(one.offRoute()).toMatchObject({ phase: 'rejoined', shaky: false })
+    })
+
+    it('waits with a run of them too, past a minute and 500 m, with the banner saying the phone had a poor signal, until the end of the route', () => {
+      const run = started(route, ['M', 'Z'])
+      // On to 2,300 m: over a kilometre and two minutes past the question. (Before, it carried on from here by itself a minute after it.)
+      run.drive(poorAt([22, 21, 20]))
+      expect(run.offRoute()).toMatchObject({ phase: 'rejoined', shaky: true })
+      // The wait ends at the end of the route, as after any rejoining.
+      run.drive(legs(10, [0, 2300], [0, 2500]))
+      expect(run.offRoute()).toBeUndefined()
+    })
+
+    it('asks again after Take me back and going on 500 m, with the banner as shaky as before, and waits until the end of the route', () => {
+      const s = started(route, ['M', 'Z'])
+      const fixes = poorAt([22, 21, 20])
+      while (s.offRoute()?.phase !== 'rejoined' && fixes.length) s.drive(fixes.splice(0, 1))
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: true })
+      s.offRoute()?.onTakeBack()
+      s.update()
+      expect(s.offRoute()?.phase).toBe('returning')
+      const asked = ofRoute(s).filter((t) => /^Back on the route/.test(t)).length
+      s.drive(fixes)
+      expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: true })
+      expect(ofRoute(s).filter((t) => /^Back on the route/.test(t))).toHaveLength(asked + 1)
+      s.drive(legs(10, [0, 2300], [0, 2500]))
+      expect(s.offRoute()).toBeUndefined()
+    })
+
+    it('keeps the words about GPS, and the place left, when the driver leaves the route again in the wait and comes back somewhere else', () => {
+      // A detour east from 1,500 m back onto the route at 1,900 m, two minutes after the poor fixes. With no poor fixes, it is asked as before.
+      const detour = legs(10, [0, 1500], [150, 1500], [150, 1900], [0, 1900], [0, 2100])
+      for (const poor of [true, false]) {
+        const s = started(route, ['M', 'Z'])
+        s.drive((poor ? poorAt([22, 21, 20]) : way).filter((f) => !(f.x === 0 && f.y > 1500)))
+        expect(s.offRoute(), `poor ${poor}`).toMatchObject({ phase: 'rejoined', shaky: poor })
+        const leftAt = s.offRoute()?.leftAt
+        const asked = ofRoute(s).filter((t) => /^Back on the route/.test(t)).length
+        s.drive(detour)
+        // (Before, the second question had lost the words about GPS.)
+        expect(s.offRoute(), `poor ${poor}`).toMatchObject({ phase: 'rejoined', shaky: poor, leftAt })
+        expect(ofRoute(s).filter((t) => /^Back on the route/.test(t)), `poor ${poor}`).toHaveLength(asked + 1)
+        // Still waiting, and the wait still ends at the end of the route.
+        s.drive(legs(10, [0, 2100], [0, 2500]))
+        expect(s.offRoute(), `poor ${poor}`).toBeUndefined()
+      }
+    })
+  })
+
+  it('waits for a tap after being off the route only by a drift of the GPS that the tracker followed, with the banner saying the phone had a poor signal', () => {
+    // On fixes that claim 15 m, the phone is put 55 m east of the street for 200 m, while the car drives on up it; then back on it.
+    const s = started(routeOf([[0, 0], [0, 2500]], [bundle('M', [8, 1200]), bundle('Z', [8, 2400])]), ['M', 'Z'])
+    s.drive(legs(10, [0, 0], [0, 300]))
+    s.drive(legs(10, [0, 300], [55, 320], [55, 520], [0, 540], [0, 700]).map((f) => ({ ...f, accuracy: 15 })))
+    expect(s.offRoute()).toMatchObject({ phase: 'rejoined', shaky: true })
+    // Seventy seconds and 700 m on: still asking. (Before, it carried on from here by itself after a minute.)
+    s.drive(legs(10, [0, 700], [0, 1400]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.offRoute()).toBeUndefined()
+    s.drive(legs(10, [0, 1400], [0, 1500]))
+    expect(s.offRoute()).toBeUndefined()
+  })
+
+  it('does not put the round back on the pass left at a junction that a later pass turns at too', () => {
+    // North up x = 0 to 400 m and east, round a block, and back down x = 0 from 800 m to the junction at 400 m, then off to the south-east. The car
+    // turns off at 350 m and comes back on the later pass at 800 m: asked. Driving on down it and turning south-east at the junction, where the pass
+    // left turns east, it is still on the later pass: no 'Back on route.', and not put back.
+    for (const ang of [110, 120, 135]) {
+      const r = (ang * Math.PI) / 180
+      const se: XY = [Math.round(400 * Math.sin(r)), Math.round(400 + 400 * Math.cos(r))]
+      const s = started(routeOf([[0, 0], [0, 400], [400, 400], [400, 800], [0, 800], [0, 400], se], [bundle('M', [408, 600]), bundle('Z', [se[0] - 8, se[1]])]), ['M', 'Z'])
+      const before = ofRoute(s).length
+      s.drive(legs(10, [0, 0], [0, 350], [-200, 350], [-200, 800], [0, 800], [0, 400], se))
+      const said = ofRoute(s).slice(before)
+      expect(said.filter((t) => t === 'Back on route.'), `${ang} deg`).toEqual([])
+      expect(said.filter((t) => /^Back on the route/.test(t)), `${ang} deg`).toHaveLength(1)
+    }
+  })
+})
+
+/*
+ * Up a street and back down one 30 m east of it, both sides thrown. An apartment block with the usual two papers sits between them, 300 m up and 15 m
+ * from each, so the route goes by it twice, with its side thrown both times: on the right going up, and on the right coming back down.
+ */
+describe('an apartment block on a street its side is thrown on twice, on the real screen', () => {
+  const TWICE: XY[] = [[0, 0], [0, 900], [30, 900], [30, 0]]
+  const flats: Stop = { id: 'K', type: 'block', pathIdx: 0, label: 'Lakeside', qty: 2, ...spot([15, 300]) }
+  const route = () => routeOf(TWICE, [flats])
+  const blockBeeps = () => vi.mocked(sound.block).mock.calls.length
+  const rest = (from: number) => legs(10, [0, from], [0, 900], [30, 900], [30, 0])
+
+  it('is passed twice by the route', () => {
+    expect(occurrences(route()).map((o) => o.key)).toEqual(['K', 'K#2'])
+  })
+
+  it('alerts once, as it is driven past, and not again on the way back', () => {
+    const s = roundScreen(route())
+    s.press('Start Round')
+    s.drive(up(280))
+    expect(s.banner()).toEqual(['K'])
+    expect(blockBeeps()).toBe(1)
+    // Its words leave the count of two out.
+    expect(s.said()).toContain('Apartment block, Lakeside, starboard.')
+    // Gone by, the banner goes, though its zone runs on another 30 m.
+    s.drive(up(320, 280))
+    expect(s.banner()).toEqual([])
+    s.drive(up(360, 320))
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+    s.drive(rest(360))
+    expect(blockBeeps()).toBe(1)
+  })
+
+  it('keeps it so through Continue Round', () => {
+    // A house on the way back down, so the round is not over once the block is.
+    const later = { ...route(), stops: [flats, noThrowAt('H', [38, 100])] }
+    const s = roundScreen(later)
+    s.press('Start Round')
+    s.drive(up(400))
+    const t = roundScreen(later, { round: s.props.round })
+    t.press('Continue Round')
+    t.drive(rest(400))
+    expect(blockBeeps()).toBe(1)
+    expect(vi.mocked(sound.noThrow).mock.calls.length).toBe(1)
+  })
+
+  it('still alerts once when a change of side part way leaves it on no side thrown, with its first pass behind the car', () => {
+    // Port going up, where it is quiet, and starboard coming down, the one pass that throws its side.
+    const sides = (down: Side): Route => ({ ...route(), sideChanges: [{ idx: 0, side: 'left' }, { idx: 2, side: down }] })
+    const s = roundScreen(sides('right'))
+    s.press('Start Round')
+    s.drive(up(600))
+    expect(blockBeeps()).toBe(0)
+    // The way down changed to port: no pass throws its side now, and its first, going up, is behind the car.
+    s.change({ route: sides('left') })
+    expect(s.props.round.handledStopIds).toEqual([])
+    s.drive(rest(600))
+    expect(blockBeeps()).toBe(1)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+  })
+
+  it('keeps that alert on the way down through Continue Round', () => {
+    const sides = (down: Side): Route => ({ ...route(), sideChanges: [{ idx: 0, side: 'left' }, { idx: 2, side: down }] })
+    const s = roundScreen(sides('right'))
+    s.press('Start Round')
+    s.drive(up(600))
+    s.change({ route: sides('left') })
+    s.drive(up(700, 600))
+    const t = roundScreen(sides('left'), { round: s.props.round })
+    t.press('Continue Round')
+    t.drive(rest(700))
+    expect(blockBeeps()).toBe(1)
+    expect(t.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  it('is passed when the car leaves the route just past it with its alert still up, and does not alert again on the way back', () => {
+    // Off to the west 25 m past it, while its zone (40 m) still runs, so its alert is still waiting to go; back to the same spot, and on round the route.
+    // (Before, the block was written off as gone by, done but not passed, and its later pass alerted again.) A house on the way back down, so the round
+    // is not over once the block is.
+    const s = roundScreen({ ...route(), stops: [flats, noThrowAt('H', [38, 100])] })
+    s.press('Start Round')
+    s.drive(up(325))
+    expect(blockBeeps()).toBe(1)
+    s.drive(legs(10, [0, 325], [-300, 325]))
+    expect(s.offRoute()?.phase).toBe('off')
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+    s.drive(legs(10, [-300, 325], [0, 325]))
+    s.drive(rest(325))
+    expect(blockBeeps()).toBe(1)
+    expect(vi.mocked(sound.noThrow).mock.calls.length).toBe(1)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  it('is passed when driven past with its alert up while back on the route somewhere else, once the driver carries on from there', () => {
+    // Up a street, across, down one 300 m east and up one 30 m east of that, both sides thrown: a block between the last two, 300 m up, is passed going
+    // down and again going up. The car turns off the first street at 300 m and comes back onto the route 100 m down the second: asked. Waiting, it drives
+    // on down past the block, which alerts; then the driver taps Carry on from here. (Before, the block was counted as a stop the carry-on skipped, and
+    // its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 200]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(blockBeeps()).toBe(1)
+    expect(s.offRoute()?.effect).toBe('Carrying on from here skips 1.8 km of houses on both sides.')
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+    s.drive(legs(10, [300, 200], [300, 0], [330, 0], [330, 500]))
+    expect(blockBeeps()).toBe(1)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  it('is passed when the driver taps Carry on from here just past it, its alert still waiting to go, and does not alert again', () => {
+    // As above, but slowing to 2 m/s past the block, and the tap comes 20 to 38 m past it: the banner has gone, but the zone of 40 m still runs.
+    // (Before, the block was written off as a stop before the spot, done but not passed, and its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    for (const past of [20, 30, 38]) {
+      vi.clearAllMocks()
+      const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+      s.press('Start Round')
+      s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 360]))
+      s.drive(legs(2, [300, 360], [300, 300 - past]))
+      expect(s.offRoute()?.phase, `${past} m`).toBe('rejoined')
+      expect(blockBeeps(), `${past} m`).toBe(1)
+      expect(s.banner(), `${past} m`).toEqual([])
+      expect(s.offRoute()?.effect, `${past} m`).toMatch(/^Carrying on from here skips 1\.\d km of houses on both sides\.$/)
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.props.round.passedBlocks, `${past} m`).toEqual(['K'])
+      s.drive(legs(10, [300, 300 - past], [300, 0], [330, 0], [330, 500]))
+      expect(blockBeeps(), `${past} m`).toBe(1)
+    }
+  })
+
+  it('is passed when driven past with its alert up while being taken back, if the driver is asked again and carries on', () => {
+    // Back on the route 100 m down the second street, the driver taps Take me back but drives on down it past the block, which alerts; 500 m on, they
+    // are asked again, and tap Carry on from here. (Before, the banner counted the block as a stop it skipped, and its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 500]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 1000]], [flats2, bundle('Z', [338, 950])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 760]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    s.offRoute()?.onTakeBack()
+    s.update()
+    s.drive(legs(10, [300, 760], [300, 420]))
+    expect(s.offRoute()?.phase).toBe('returning')
+    expect(blockBeeps()).toBe(1)
+    s.drive(legs(10, [300, 420], [300, 230]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(s.offRoute()?.effect).not.toMatch(/stop/)
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    s.drive(legs(10, [300, 230], [300, 0], [330, 0], [330, 700]))
+    expect(blockBeeps()).toBe(1)
+  })
+
+  it('stays quiet on its later pass while the round still waits, after being driven past with its alert up back on the route somewhere else', () => {
+    // As above, but the driver never taps: back on the route somewhere else, they drive on past the block and round past it again. (Before, it alerted
+    // on both passes.) Carry on from here then counts it as passed.
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 0], [330, 0], [330, 450]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(blockBeeps()).toBe(1)
+    expect(vi.mocked(say).mock.calls.filter(([text]) => text.startsWith('Apartment block'))).toHaveLength(1)
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+  })
+
+  it('is not passed by driving past it while back on the route somewhere else when the driver goes back instead, and alerts as they come to it again', () => {
+    // As above, but the driver drives back up the route towards where it was left (taken as Take me back), and on round to the block again.
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 200]))
+    s.drive(legs(10, [300, 200], [300, 1000], [0, 1000], [0, 300], [0, 290]))
+    expect(s.offRoute()).toBeUndefined()
+    expect(s.props.round.passedBlocks ?? []).toEqual([])
+    const before = blockBeeps()
+    s.drive(legs(10, [0, 290], [0, 1000], [300, 1000], [300, 200]))
+    expect(blockBeeps()).toBe(before + 1)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  it('is passed when driven past with its alert up on coming back onto the route somewhere else, before the round asks, once the driver carries on', () => {
+    // As above, but the block is 30 to 70 m after where the car comes back onto the second street: it alerts and is driven past while the round is still
+    // making sure the car is driving along the street, not across it, before it asks. (Before, the banner counted it as a stop skipped, and its later
+    // pass alerted again.)
+    for (const y of [870, 850, 830]) {
+      vi.clearAllMocks()
+      const flats2: Stop = { ...flats, ...spot([315, y]) }
+      const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 1000]], [flats2, bundle('Z', [338, 950])]))
+      s.press('Start Round')
+      s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900]))
+      const phases: string[] = []
+      for (const f of legs(10, [300, 900], [300, 600])) {
+        s.drive([f])
+        if (blockBeeps() && !phases.length) phases.push(s.offRoute()?.phase ?? 'on')
+      }
+      expect(phases, `${y}`).toEqual(['off'])
+      expect(s.offRoute()?.phase, `${y}`).toBe('rejoined')
+      expect(s.offRoute()?.effect, `${y}`).not.toMatch(/stop/)
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.props.round.passedBlocks, `${y}`).toEqual(['K'])
+      s.drive(legs(10, [300, 600], [300, 0], [330, 0], [330, 1000]))
+      expect(blockBeeps(), `${y}`).toBe(1)
+    }
+  })
+
+  it('is passed when the driver taps Carry on from here within a few metres past it, its alert still up, and does not alert again', () => {
+    // As above, with the tap 5 to 14 m past the block: the carry-on counts it as still ahead, so its alert stays up, and it is passed as the car
+    // drives on. (Before, it was written off as gone by, done but not passed, and its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    for (const past of [5, 10, 14]) {
+      vi.clearAllMocks()
+      const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+      s.press('Start Round')
+      s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 360]))
+      s.drive(legs(2, [300, 360], [300, 300 - past]))
+      expect(s.offRoute()?.phase, `${past} m`).toBe('rejoined')
+      expect(blockBeeps(), `${past} m`).toBe(1)
+      expect(s.offRoute()?.effect, `${past} m`).not.toMatch(/stop/)
+      s.offRoute()?.onCarryOn()
+      s.update()
+      s.drive(legs(10, [300, 300 - past], [300, 0], [330, 0], [330, 500]))
+      expect(blockBeeps(), `${past} m`).toBe(1)
+      expect(s.props.round.passedBlocks, `${past} m`).toEqual(['K'])
+    }
+  })
+
+  it('is passed when the car leaves the route again just past it in the wait, its alert still up, once the driver carries on from further on', () => {
+    // Back on the route somewhere else, the car drives on past the block, slowing, and leaves the route 25 m past it while its alert is still waiting
+    // to go; it comes back onto the route further on, and the driver carries on from there. (Before, the block was forgotten on leaving the route: the
+    // banner counted it as a stop skipped, and its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 400]))
+    s.drive(legs(3, [300, 400], [300, 275]))
+    expect(blockBeeps()).toBe(1)
+    s.drive(legs(10, [300, 275], [150, 275], [150, 150], [300, 150], [300, 0], [330, 0], [330, 100]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(s.offRoute()?.effect).not.toMatch(/stop/)
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    s.drive(legs(10, [330, 100], [330, 600]))
+    expect(blockBeeps()).toBe(1)
+  })
+
+  it('is passed when driven past with its alert up while back on the route somewhere else, if the driver then skips past it from the menu', async () => {
+    // As above, but the driver uses the menu's Skip, to a spot past the block, rather than Carry on from here. (Before, the skip wrote it off unseen,
+    // and its later pass alerted again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 200]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(blockBeeps()).toBe(1)
+    await skipTo(s, 2100)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    expect(s.props.round.handledStopIds).toEqual(expect.arrayContaining(['K', 'K#2']))
+    s.drive(legs(10, [300, 200], [300, 0], [330, 0], [330, 600]))
+    expect(blockBeeps()).toBe(1)
+  })
+
+  it('still alerts once, on its next pass, when a skip goes past its first pass and no side it is on is thrown', async () => {
+    // Port thrown both ways: the block is on no side thrown, so it alerts on its first pass only. A skip past that pass writes it off unseen, so it
+    // alerts on the next. (Before, it went by the rest of the round with no alert at all.) A house on the way down keeps the round from being over.
+    const port: Route = { ...route(), stops: [flats, noThrowAt('H', [22, 100])], sideChanges: [{ idx: 0, side: 'left' }] }
+    const s = roundScreen(port)
+    s.press('Start Round')
+    s.drive(up(100))
+    await skipTo(s, 500)
+    expect(s.props.round.handledStopIds).not.toContain('K')
+    s.drive(rest(500))
+    expect(blockBeeps()).toBe(1)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+    // Skipped back before its first pass, it alerts there again.
+    const t = roundScreen(port)
+    t.press('Start Round')
+    t.drive(up(100))
+    await skipTo(t, 500)
+    await skipTo(t, 200)
+    t.drive(rest(200))
+    expect(blockBeeps()).toBe(2)
+    expect(t.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  it('alerts once, on no side thrown, when the car leaves the route at it, its alert up, and the driver carries on from further on', async () => {
+    // Port thrown both ways, as above: slowing past the block, the car turns off west at it or up to 12 m past it, its alert still up, comes back onto
+    // the street 300 m on and carries on, and, for the second time round, skips on from the menu later. It came up, so it is not taken for written off
+    // unseen, nor is it once done. (Before, it alerted again on its later pass.)
+    const port: Route = { ...route(), stops: [flats, noThrowAt('H', [22, 100])], sideChanges: [{ idx: 0, side: 'left' }] }
+    for (const skip of [false, true]) {
+      for (const past of [0, 12]) {
+        vi.clearAllMocks()
+        const s = roundScreen(port)
+        s.press('Start Round')
+        s.drive([...up(260), ...legs(4, [0, 260], [0, 300 + past])])
+        expect(blockBeeps(), `${past} m`).toBe(1)
+        s.drive(legs(10, [0, 300 + past], [-150, 300 + past], [-150, 600], [0, 600], [0, 780]))
+        expect(s.offRoute()?.phase, `${past} m`).toBe('rejoined')
+        s.offRoute()?.onCarryOn()
+        s.update()
+        if (skip) {
+          s.drive(legs(10, [0, 780], [0, 900], [30, 900], [30, 860]))
+          await skipTo(s, 1000)
+          s.drive(legs(10, [30, 860], [30, 0]))
+        } else s.drive(rest(780))
+        expect(blockBeeps(), `${past} m${skip ? ', skip' : ''}`).toBe(1)
+      }
+    }
+  })
+
+  it('is passed when it is driven past during a drift of the GPS onto a later street of the route beside it, and does not alert again there', () => {
+    // Up a street, round, and up one 50 m east of it, the same way: the block is between the two, passed on both. With its alert up on the first, 25 m
+    // before it or just past it, the fixes are 70 m east, on the later street, for 10 to 20 s: the round holds back the jump along the route, and lets
+    // it go as the fixes come back. (Before, the block was kept as one driven past on the later street while the jump was held, forgotten as the jump
+    // was let go, and alerted again there.)
+    const pts: XY[] = [[0, 0], [0, 300], [100, 300], [100, 120], [50, 120], [50, 600], [300, 600]]
+    const beside: Stop = { ...flats, ...spot([25, 200]) }
+    for (const from of [175, 205, 215]) {
+      for (const n of [10, 20]) {
+        vi.clearAllMocks()
+        const s = roundScreen(routeOf(pts, [beside, noThrowAt('H', [250, 608])]))
+        s.press('Start Round')
+        const all = legs(8, ...pts)
+        const k0 = all.findIndex((f) => f.x === 0 && f.y >= from)
+        let asked = false
+        for (const [i, f] of all.entries()) {
+          s.drive([i >= k0 && i < k0 + n ? { ...f, x: f.x + 70 } : f])
+          if (s.offRoute()?.phase === 'rejoined') asked = true
+        }
+        expect(asked, `${from} m, ${n} s`).toBe(false)
+        expect(blockBeeps(), `${from} m, ${n} s`).toBe(1)
+        expect(s.props.round.passedBlocks, `${from} m, ${n} s`).toEqual(['K'])
+      }
+    }
+  })
+
+  it('alerts again as the car gets to it when the driver turns off onto a later street just before it, is asked, and goes back', () => {
+    // Up a street, round, and back down one 80 m east of it. With its alert up, 22 or 35 m before the block, the car cuts across to the later street,
+    // never far enough from the route to be off it: the round holds back the jump along the route, and asks. The driver taps Take me back, or just
+    // drives back, across and on up past the block. The turn did not pass it, so it alerts again on the real pass, and is passed then. (Before, it
+    // was counted as passed as the car cut across, being within its alert distance of the place last followed, and was quiet on the real pass.)
+    for (const ahead of [22, 35]) {
+      for (const tap of [true, false]) {
+        const name = `${ahead} m, ${tap ? 'Take me back' : 'driven back'}`
+        vi.clearAllMocks()
+        const s = roundScreen(routeOf([[0, 0], [0, 1000], [80, 1000], [80, 0], [110, 0], [110, 600]], [{ ...flats, ...spot([8, 300 + ahead]) }, noThrowAt('H', [118, 500])]))
+        s.press('Start Round')
+        s.drive(up(300))
+        expect(s.banner(), name).toEqual(['K'])
+        s.drive(legs(10, [0, 300], [40, 304], [80, 308], [80, 60]))
+        expect(s.offRoute()?.phase, name).toBe('rejoined')
+        expect(s.props.round.passedBlocks ?? [], name).toEqual([])
+        if (tap) {
+          s.offRoute()?.onTakeBack()
+          s.update()
+        }
+        s.drive(legs(10, [80, 60], [80, 300], [40, 304], [0, 300], [0, 500]))
+        expect(blockBeeps(), name).toBe(2)
+        expect(s.props.round.passedBlocks, name).toEqual(['K'])
+      }
+    }
+  })
+
+  it('is not counted by the banner as a stop that comes up again when the driver, having driven past it in the wait, carries on from before it', () => {
+    // Back on the route somewhere else, the car drives on past the block, which alerts; then it leaves the route again and comes back onto it before
+    // the block, and is asked again. Carrying on from there, the block is still to come, and nothing done comes up again. (Before, the banner said 2
+    // stops after it would come up again.)
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+    s.press('Start Round')
+    s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 220]))
+    expect(blockBeeps()).toBe(1)
+    s.drive(legs(10, [300, 220], [150, 220], [150, 650], [300, 650], [300, 460]))
+    expect(s.offRoute()?.phase).toBe('rejoined')
+    expect(s.offRoute()?.effect).toBe('Carrying on from here skips 1.5 km of houses on both sides.')
+    s.offRoute()?.onCarryOn()
+    s.update()
+    expect(s.props.round.handledStopIds).not.toContain('K')
+    s.drive(legs(10, [300, 460], [300, 0], [330, 0], [330, 600]))
+    expect(blockBeeps()).toBe(2)
+    expect(s.props.round.passedBlocks).toEqual(['K'])
+  })
+
+  describe('driven past on a part of the route the car cut across to, before the round asks', () => {
+    // Up a street and back down one 80 m east of it, then up one 30 m east of that: the block is between the last two, passed going down and coming
+    // up. The car cuts across from the first street at 300 m to the second, too short a way off the route to be off it, and drives down past the block,
+    // which alerts while the round holds back the jump along the route, until it asks.
+    const flats3: Stop = { ...flats, ...spot([95, 220]) }
+    const cut = () => {
+      const s = roundScreen(routeOf([[0, 0], [0, 1000], [80, 1000], [80, 0], [110, 0], [110, 600]], [flats3, noThrowAt('H', [118, 500])]))
+      s.press('Start Round')
+      let phase: string | null = null
+      for (const f of legs(10, [0, 0], [0, 300], [40, 304], [80, 308], [80, 60])) {
+        s.drive([f])
+        if (blockBeeps() && phase === null) phase = s.offRoute()?.phase ?? 'on'
+      }
+      expect(phase).toBe('on')
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      return s
+    }
+
+    it('is not passed when the driver goes back instead, and alerts as they come to it again', () => {
+      // Take me back, back to where the route was left, and round the route. (Before, it was passed then, with its other pass, and never alerted again.)
+      const s = cut()
+      s.offRoute()?.onTakeBack()
+      s.update()
+      s.drive(legs(10, [80, 60], [80, 300], [40, 304], [0, 300], [0, 350]))
+      expect(s.offRoute()).toBeUndefined()
+      expect(s.props.round.passedBlocks ?? []).toEqual([])
+      s.drive(legs(10, [0, 350], [0, 1000], [80, 1000], [80, 0], [110, 0], [110, 600]))
+      expect(blockBeeps()).toBe(2)
+      expect(s.props.round.passedBlocks).toEqual(['K'])
+    })
+
+    it('is passed when the driver carries on from there', () => {
+      const s = cut()
+      expect(s.offRoute()?.effect).not.toMatch(/stop/)
+      s.offRoute()?.onCarryOn()
+      s.update()
+      expect(s.props.round.passedBlocks).toEqual(['K'])
+      s.drive(legs(10, [80, 60], [80, 0], [110, 0], [110, 600]))
+      expect(blockBeeps()).toBe(1)
+    })
+  })
+
+  it('alerts once when it is 30 to 35 m before the head of a court, where its two passes come into reach before the first is settled', () => {
+    // Into a court 400 m deep and back out, both sides thrown: the block, 12 m to the side, is passed on the way in and on the way out, 60 to 70 m
+    // apart along the route, and the way out comes into reach before the way in is driven past. (Before, it came up again, with its own beep and words.)
+    for (const head of [30, 35]) {
+      for (const speed of [5, 8, 12]) {
+        vi.clearAllMocks()
+        const court: Stop = { ...flats, ...spot([12, 400 - head]) }
+        const s = roundScreen(routeOf([[0, 0], [0, 400], [0, 0], [400, 0]], [court]))
+        s.press('Start Round')
+        s.drive(legs(speed, [0, 0], [0, 400], [0, 0], [200, 0]))
+        expect(blockBeeps(), `${head} m, ${speed} m/s`).toBe(1)
+        expect(vi.mocked(say).mock.calls.filter(([text]) => text.startsWith('Apartment block')), `${head} m, ${speed} m/s`).toHaveLength(1)
+        expect(s.props.round.passedBlocks, `${head} m, ${speed} m/s`).toEqual(['K'])
+      }
+    }
+  })
+
+  it('still alerts on the later pass of a block a skip went past, as it was never seen', async () => {
+    const s = roundScreen(route())
+    s.press('Start Round')
+    s.drive(up(100))
+    await skipTo(s, 500)
+    expect(s.props.round.handledStopIds).toContain('K')
+    s.drive(rest(500))
+    expect(blockBeeps()).toBe(1)
+    expect(s.props.round.passedBlocks).toEqual(['K#2'])
+  })
+
+  it('still alerts once on the pass a start or a skip past two of its passes kept it on, through Continue Round, so the round finishes', async () => {
+    // Port thrown, up a street, down one 30 m east of it and up one 5 m west of it: the block, between the first two, is on no side thrown on its three
+    // passes, so it alerts once. A start part way, or a skip, past its first two passes keeps its alert on the third; the round screen is left before
+    // it, and the round carried on. (Before, Continue Round put its alert back on its second pass, behind the car, so it never alerted, and the round
+    // never finished.)
+    const THRICE: XY[] = [[0, 0], [0, 900], [30, 900], [30, 0], [-5, 0], [-5, 900], [-200, 900]]
+    const port: Route = { ...routeOf(THRICE, [flats, noThrowAt('H', [-13, 800])]), sideChanges: [{ idx: 0, side: 'left' }] }
+    for (const how of ['start', 'skip']) {
+      vi.clearAllMocks()
+      const s = roundScreen(port)
+      if (how === 'start') {
+        s.press('Choose Where to Start')
+        s.find<Parameters<typeof StartPicker>[0]>(StartPicker)?.onPick(2000, 'here')
+        s.update()
+      } else {
+        s.press('Start Round')
+        s.drive(up(100))
+        await skipTo(s, 2000)
+      }
+      expect(s.props.round.courtLegs, how).toEqual({ K: 'ahead' })
+      s.drive(legs(10, [-5, 160], [-5, 200]))
+      const t = roundScreen(port, { round: s.props.round })
+      t.press('Continue Round')
+      t.drive(legs(10, [-5, 200], [-5, 900], [-200, 900]))
+      expect(blockBeeps(), how).toBe(1)
+      expect(t.props.round.passedBlocks, how).toEqual(['K'])
+      expect(t.find<Parameters<typeof RoundBar>[0]>(RoundBar)?.remaining, how).toBe(0)
+    }
+  })
+
+  describe('what the picker says a start or a skip will do', () => {
+    /** The menu's Skip, as far as its picker. */
+    const skipPicker = (s: ReturnType<typeof roundScreen>) => {
+      s.find<Parameters<typeof RoundBar>[0]>(RoundBar)?.onMenu()
+      s.update()
+      const menu = s.find<Parameters<typeof RoundMenu>[0]>(RoundMenu)
+      menu?.onClose()
+      menu?.onSkip()
+      s.update()
+      const picker = s.find<Parameters<typeof StartPicker>[0]>(StartPicker)
+      if (!picker) throw new Error('No picker is up')
+      return picker
+    }
+    /** The words of the Skip question, as to the stops. */
+    const asked = (s: ReturnType<typeof roundScreen>) => s.all().map(words).filter((text) => /count as done|come up again|carries on from there/.test(text))
+
+    it('is what it does, past the one alerting pass of a block on no side thrown, which then alerts on its next pass', () => {
+      // Port thrown both ways, with a house up the first street: the block alerts on its first pass only, and a start or a skip past it keeps its alert
+      // on its next pass, so it does not count as done. (Before, the picker said 1 stop before the spot would count as done, and the Skip question
+      // then said the round carries on from there.)
+      const port: Route = { ...route(), stops: [flats, noThrowAt('H', [-8, 700])], sideChanges: [{ idx: 0, side: 'left' }] }
+      const s = roundScreen(port)
+      s.press('Choose Where to Start')
+      const start = s.find<Parameters<typeof StartPicker>[0]>(StartPicker)
+      expect(start?.effect(500)).toEqual({ newly: 0, back: 0 })
+      start?.onPick(500, 'here')
+      s.update()
+      expect(s.props.round.handledStopIds).toEqual([])
+      const t = roundScreen(port)
+      t.press('Start Round')
+      t.drive(up(100))
+      const skip = skipPicker(t)
+      expect(skip.effect(500)).toEqual({ newly: 0, back: 0 })
+      skip.onPick(500, 'the spot')
+      t.update()
+      expect(asked(t)).toEqual(['The round carries on from there.'])
+    })
+
+    it('is what it does, and what the Skip question says, when a block was driven past with its alert up while the round waited', () => {
+      // Back on the route somewhere else, the car drives on past the block, which alerts, and the driver skips from the menu to a spot past it. The skip
+      // counts the block as passed, with its other pass, and only the house before the spot as done. (Before, the picker said 2 stops.)
+      const flats2: Stop = { ...flats, ...spot([315, 300]) }
+      const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550]), noThrowAt('H', [-8, 600])]))
+      s.press('Start Round')
+      s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 200]))
+      expect(s.offRoute()?.phase).toBe('rejoined')
+      expect(blockBeeps()).toBe(1)
+      const picker = skipPicker(s)
+      expect(picker.effect(2100)).toEqual({ newly: 1, back: 0 })
+      picker.onPick(2100, 'the spot')
+      s.update()
+      expect(asked(s)).toEqual(['1 stop before it will count as done.'])
+    })
+  })
+
+  describe('kept up by Carry on from here', () => {
+    const flats2: Stop = { ...flats, ...spot([315, 300]) }
+    const blockSaid = () => vi.mocked(say).mock.calls.map(([text]) => text).filter((text) => text.startsWith('Apartment block'))
+
+    it('still says its words once the side it is on is thrown, when they were waiting for it at the tap', () => {
+      // Up a street, across, and down one 300 m east of it, thrown starboard down to 310 m and port, the block's side, after that; then up one 30 m east.
+      // Back on the route on the way down, the block's alert comes up at about 340 m, its words waiting for the side, and the driver taps Carry on from
+      // here before the change. (Before, its words were never said.)
+      const sides: Route = {
+        ...routeOf([[0, 0], [0, 1000], [300, 1000], [300, 310], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]),
+        sideChanges: [{ idx: 0, side: 'both' }, { idx: 2, side: 'right' }, { idx: 3, side: 'left' }, { idx: 4, side: 'both' }],
+      }
+      for (const tapAt of [330, 320, 312]) {
+        vi.clearAllMocks()
+        const s = roundScreen(sides)
+        s.press('Start Round')
+        s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 380]))
+        s.drive(legs(2, [300, 380], [300, tapAt]))
+        expect(s.offRoute()?.phase, `${tapAt}`).toBe('rejoined')
+        expect(s.banner(), `${tapAt}`).toEqual(['K'])
+        expect(blockSaid(), `${tapAt}`).toEqual([])
+        s.offRoute()?.onCarryOn()
+        s.update()
+        expect(s.banner(), `${tapAt}`).toEqual(['K'])
+        s.drive(legs(2, [300, tapAt], [300, 280]))
+        s.drive(legs(10, [300, 280], [300, 0], [330, 0], [330, 600]))
+        expect(blockBeeps(), `${tapAt}`).toBe(1)
+        expect(blockSaid(), `${tapAt}`).toEqual(['Apartment block, Lakeside, port.'])
+        expect(s.props.round.passedBlocks, `${tapAt}`).toEqual(['K'])
+      }
+    })
+
+    it('says its words once more, with no second beep, when the tap cut them off, and not when they had been said', () => {
+      // Both sides thrown: back on the route on the way down, the block's words are asked for as its alert comes up, and the driver taps Carry on from
+      // here at once. What the tap stops is the speech engine's to say: here, those words, or other words with the block's said in full before them.
+      // (Before, words cut off by the tap were never said again.)
+      for (const cut of [true, false]) {
+        vi.clearAllMocks()
+        const s = roundScreen(routeOf([[0, 0], [0, 1000], [300, 1000], [300, 0], [330, 0], [330, 600]], [flats2, bundle('Z', [338, 550])]))
+        s.press('Start Round')
+        s.drive(legs(10, [0, 0], [0, 300], [150, 300], [150, 900], [300, 900], [300, 380]))
+        let at = 380
+        for (const f of legs(2, [300, 380], [300, 300])) {
+          s.drive([f])
+          at = f.y
+          if (blockSaid().length) break
+        }
+        expect(s.offRoute()?.phase, `${cut}`).toBe('rejoined')
+        const asked = blockSaid()
+        expect(asked, `${cut}`).toHaveLength(1)
+        vi.mocked(stopSpeaking).mockReturnValueOnce(cut ? asked : ['Back on the route.'])
+        s.offRoute()?.onCarryOn()
+        s.update()
+        expect(s.banner(), `${cut}`).toEqual(['K'])
+        s.drive(legs(2, [300, at], [300, 280]))
+        s.drive(legs(10, [300, 280], [300, 0], [330, 0], [330, 600]))
+        expect(blockBeeps(), `${cut}`).toBe(1)
+        expect(blockSaid(), `${cut}`).toEqual(cut ? [...asked, ...asked] : asked)
+        expect(s.props.round.passedBlocks, `${cut}`).toEqual(['K'])
+      }
+    })
   })
 })

@@ -614,8 +614,12 @@ export function createSpeaker<U extends Utterance>(deps: SpeakerDeps<U>) {
         waiting = cue
       }
     },
-    /** Stop talking, and drop anything waiting to be said. */
-    stop() {
+    /**
+     * Stop talking, and drop anything waiting to be said. Gives the words that were lost by it: those being said or got ready, and those that
+     * were waiting, so that words that must still be heard can be asked for again.
+     */
+    stop(): string[] {
+      const lost = [...(busy && current ? [current] : []), ...queued, waitingUrgent, waiting, waitingMinor].flatMap((cue) => (cue ? [cue.text] : []))
       epoch++
       busy = false
       current = null
@@ -624,6 +628,7 @@ export function createSpeaker<U extends Utterance>(deps: SpeakerDeps<U>) {
       waitingMinor = null
       queued = []
       hush()
+      return lost
     },
     /** A silent word, said straight away from a tap: iOS only lets a page speak once it has. Being silent, it wakes nothing: see `spokeAt`. */
     unlock() {
@@ -678,13 +683,14 @@ export function say(text: string, options?: SayOptions): void {
   }
 }
 
-/** Stop talking, and drop anything waiting to be said. */
-export function stopSpeaking(): void {
-  if (!speechAvailable() || !speaker) return
+/** Stop talking, and drop anything waiting to be said. Gives the words that were lost by it (see the speaker's `stop`): none where the phone can't speak. */
+export function stopSpeaking(): string[] {
+  if (!speechAvailable() || !speaker) return []
   try {
-    speaker.stop()
+    return speaker.stop()
   } catch {
     // Nothing to stop.
+    return []
   }
 }
 
